@@ -15,7 +15,7 @@ from typing import Any
 from adaptive import Forecast, market_breadth, peer_score, risk_budget, trade_limits, walk_forward
 from forward import AS_OF, check_forward
 from robustness import CANDIDATE, CONTROL, score_attribution, score_audit
-from market_data import Bundle, load_bundle, sha256, month_ends
+from market_data import Bundle, describe, load_bundle, sha256, month_ends
 
 import numpy as np
 import pandas as pd
@@ -147,12 +147,18 @@ def signal_from_raw(bundle: Bundle, i: int, raw: np.ndarray, adv: np.ndarray,
                   eligible, z, adv, raw, volatility)
 
 
-def build_signals(bundle: Bundle, cfg: dict) -> list[Signal]:
+def build_signals(bundle: Bundle, cfg: dict, *, adv20: pd.DataFrame | None = None) -> list[Signal]:
     f, p = bundle.frames, bundle.adjusted
     ret = p.pct_change(fill_method=None)
     momentum = p.shift(cfg["momentum_short_skip"]) / p.shift(cfg["history_window"]) - 1
     risk = -ret.rolling(cfg["volatility_window"], min_periods=cfg["volatility_min_observations"]).std(ddof=1)
-    adv = f["amount"].rolling(cfg["adv_window"], min_periods=cfg["adv_min_observations"]).mean()
+    if adv20 is None:
+        adv = f["amount"].rolling(cfg["adv_window"], min_periods=cfg["adv_min_observations"]).mean()
+    else:
+        if (cfg["adv_window"] != 20 or cfg["adv_min_observations"] != 20
+                or not adv20.index.equals(p.index) or not adv20.columns.equals(p.columns)):
+            raise ValueError("Expected aligned, complete trailing 20-day average amounts")
+        adv = adv20
     history = f["close"].rolling(cfg["history_window"], min_periods=1).count()
     idx = bundle.dates
     signal_indices = month_ends(idx)
@@ -1014,7 +1020,10 @@ def main() -> None:
                 **performance(sub.return_after_assumed_product_fees.to_numpy(),
                               benchmark_returns.reindex(sub.date).to_numpy(), cfg["annual_trading_days"])})
     save_csv(pd.DataFrame(product_metrics), output / "product_fee_metrics.csv")
-    summary = {"replication_expected": replication_expected,
+    transfer_path = cfg["data_dir"] / "transfer.npz"
+    transfer_input = (describe(transfer_path) if replication_expected and args.config is None
+                      and transfer_path.exists() and (cfg["data_dir"] / "market.npz").exists() else None)
+    summary = {"replication_expected": replication_expected, "transfer_input": transfer_input,
                "parameters_sha256": parameter_hash, "forward_check": forward_info, "title": cfg["project_title"], "elapsed_seconds": time.time()-started,
                "strategies": len(runs), "trade_date_count": len(runs["research"]["daily"]),
                "signals_count_including_latest_unexecuted": len(signals),

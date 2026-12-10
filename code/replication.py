@@ -154,7 +154,9 @@ def simulate(bundle, signals, forecasts, spec, cfg, openings, mode, initial=None
             limits = trade_limits(s.adv, spec["initial_capital"], cfg["capacity_participation"])
             orders = plan(units, cash, bundle.marks[i-1], target, limits, upper)
         ended = bundle.out <= np.datetime64(date.date())
-        units[ended] = 0.  # 保守退市归零，剩余头寸的市值损失自然进入当日收益
+        lost = float(units[ended] @ bundle.marks[i-1, ended])
+        recovery = lost if spec["terminal"] == "last_mark_cash" else 0.
+        units[ended] = 0.  # 基准情景归零。另列以末价收回现金的敏感性检验。
         if i in schedule and mode == "staged":
             opening = openings[date]
             st = bundle.frames["is_st"].iloc[i].to_numpy() == 1
@@ -194,12 +196,15 @@ def simulate(bundle, signals, forecasts, spec, cfg, openings, mode, initial=None
                          "available_at_open": fill.available, "reserved_at_open": fill.reserve,
                          "cancelled_at_close": fill.cancelled,
                          "fills": int((traded > 1e-12).sum())})
+        cash += recovery  # 假设的回收款不用于同日开盘和收盘下单
+        before += recovery
         current = float(units @ marks + cash)
         if (not np.isfinite(current) or current <= 0 or cash < -1e-12 or units.min() < -1e-12
                 or abs(current-(before+open_pnl-cost)) > 1e-11):
             raise ArithmeticError(f"Cash or NAV reconciliation failed on {date}")
         daily.append({"date": date, "prior": previous, "close_before_trades": before,
                       "open_sale_adjustment": open_pnl, "trading_cost": cost, "nav": current,
+                      "ended_value": lost, "recovery": recovery,
                       "return_net": current/previous - 1, "cash": cash, "holdings": int((units > 0).sum())})
         previous = current
     return pd.DataFrame(daily), pd.DataFrame(logs), (units, cash, state)

@@ -309,3 +309,111 @@ def staged_evidence(daily: pd.DataFrame, root: Path, annual: int) -> None:
                             "sharpe_delta": observed[j], "low_95": low, "high_95": high,
                             "simultaneous_low_95": observed[j]-radius, "simultaneous_high_95": observed[j]+radius})
     pd.DataFrame(results).to_csv(root / "staged_uncertainty.csv", index=False, float_format="%.12g")
+
+
+def audit_transfer(root: Path, expected_input: dict, params: dict) -> dict:
+    """用日流水重新算深市检验的现金、费用与风险指标，和沪市使用同一交易日历。"""
+    import json
+
+    meta = json.loads((root / "transfer.json").read_text(encoding="utf-8"))
+    if meta["source"] != expected_input:
+        raise ValueError("Transfer panel changed during the run")
+    summary = pd.read_csv(root / "transfer_comparison.csv", parse_dates=["start", "end"])
+    daily = pd.read_csv(root / "transfer_daily.csv", parse_dates=["date"])
+    logs = pd.read_csv(root / "transfer_rebalances.csv", parse_dates=["date", "signal_date"])
+    reference = pd.read_csv(root / "execution_daily.csv", parse_dates=["date"])
+    reference = reference[reference.execution.eq("staged") & reference.cost_bps.eq(15)]
+    keys = ["sample", "strategy", "cost_bps", "terminal"]
+    names = set(reference.strategy)
+    conditions = {(15, "zero"), (50, "zero"), (15, "last_mark_cash")}
+    required = {(s, name, *cost) for name in names for s in ("earlier", "course") for cost in conditions}
+    groups = {k: v for k, v in daily.groupby(keys)}
+    trades = {k: v for k, v in logs.groupby(keys)}
+    if (len(summary) != meta["scenarios"] or summary.duplicated(keys).any()
+            or set(summary.set_index(keys).index) != required or set(groups) != required or set(trades) != required):
+        raise ValueError("Missing or duplicate transfer scenario")
+    if ((logs.max_participation > params["capacity_participation"]+1e-10).any()
+            or (logs.reserved_at_open > logs.available_at_open+1e-10).any()
+            or (logs.bought*(1+logs.cost_bps/10000) > logs.reserved_at_open+1e-10).any()
+            or (daily.nav <= 0).any() or (daily.cash < -1e-10).any() or (daily.cash > daily.nav+1e-10).any()):
+        raise ValueError("Infeasible transfer execution")
+    errors = []
+    for k, row in summary.set_index(keys).iterrows():
+        sample, name, cost, terminal = k
+        d, t = groups[k], trades[k]
+        calendar = pd.DatetimeIndex(d.date)
+        reference_dates = reference.loc[reference["sample"].eq(sample) & reference.strategy.eq(name), "date"]
+        expected = calendar[~calendar.to_period("M").duplicated()]
+        if (not calendar.equals(pd.DatetimeIndex(reference_dates)) or len(d) != row.observations
+                or not expected.equals(pd.DatetimeIndex(t.date)) or len(t) != row.rebalances
+                or not calendar[calendar.get_indexer(expected[1:])-1].equals(pd.DatetimeIndex(t.signal_date.iloc[1:]))
+                or (t.signal_date >= t.date).any() or calendar[0] != row.start or calendar[-1] != row.end):
+            raise ValueError("Transfer dates differ from the expected calendar")
+        reset = d.ended_value.to_numpy() if terminal == "last_mark_cash" else np.zeros(len(d))
+        np.testing.assert_allclose(d.recovery, reset, rtol=0, atol=1e-11)
+        fees = (t.bought+t.sold)*cost/10000
+        fee_daily = pd.Series(fees.to_numpy(), index=t.date).reindex(calendar, fill_value=0.)
+        flows = pd.Series((t.sold-t.bought-fees).to_numpy(), index=t.date).reindex(calendar, fill_value=0.)
+        np.testing.assert_allclose(d.trading_cost, fee_daily, rtol=0, atol=1e-10)
+        np.testing.assert_allclose(d.cash, 1+np.cumsum(flows.to_numpy()+reset), rtol=0, atol=1e-9)
+        np.testing.assert_allclose(d.nav, d.close_before_trades+d.open_sale_adjustment-fee_daily.to_numpy(),
+                                   rtol=0, atol=1e-9)
+        nav = d.nav.to_numpy()
+        ret = nav/np.r_[1., nav[:-1]]-1
+        errors.append(float(np.max(np.abs(ret-d.return_net))))
+        annual = params["annual_trading_days"]
+        dd = nav/np.maximum.accumulate(np.r_[1., nav])[1:]-1
+        np.testing.assert_allclose([row.total_return, row.annualized_return, row.max_drawdown, row.sharpe_rf0],
+                                   [nav[-1]-1, nav[-1]**(annual/len(nav))-1, dd.min(),
+                                    np.sqrt(annual)*ret.mean()/ret.std(ddof=1)], rtol=0, atol=1e-9)
+    if max(errors) > 1e-9:
+        raise ArithmeticError("Transfer daily returns differ from NAV")
+    points = daily[daily.cost_bps.eq(15) & daily.terminal.eq("zero")]
+    transfer_evidence(root, reference, points, params["annual_trading_days"])
+    return {"scenarios": len(summary), "daily_rows": len(daily), "rebalances": len(logs),
+            "max_return_error": max(errors), "passed": True}
+
+
+def transfer_evidence(root, shanghai, shenzhen, annual):
+    """每次对两地同时抽取同一段交易日，保留市场共同波动，不重复计算样本数。"""
+    rows, by_year = [], []
+    for sample in ("earlier", "course"):
+        def paired(table):
+            data = table[table["sample"].eq(sample) & table.strategy.isin((CONTROL, CANDIDATE))]
+            return data.pivot(index="date", columns="strategy", values="return_net")[[CONTROL, CANDIDATE]]
+        sh, sz = paired(shanghai), paired(shenzhen)
+        if not sh.index.equals(sz.index):
+            raise ValueError("Cannot resample markets on different dates")
+        paths = np.stack([sh.to_numpy(), sz.to_numpy()], axis=1)
+        active = paths[:, :, 1]-paths[:, :, 0]
+        corr = np.corrcoef(active.T)[0, 1]
+        for year in sorted(set(sh.index.year)):
+            win = sh.index.year == year
+            excess = np.diff((1+paths[win]).prod(axis=0), axis=1).ravel()
+            by_year.append({"sample": sample, "year": year, "observations": int(win.sum()),
+                            "shanghai_difference": excess[0], "shenzhen_difference": excess[1]})
+
+        def difference(series):
+            ratio = np.sqrt(annual)*series.mean(axis=-3)/series.std(axis=-3, ddof=1)
+            return ratio[..., 1]-ratio[..., 0]
+
+        n = len(paths)
+        observed = difference(paths)
+        for block in (21, 63):
+            rng = np.random.default_rng(20261210)
+            replicates = []
+            for _ in range(40):
+                start = rng.integers(0, n, (50, (n+block-1)//block))
+                idx = (start[..., None] + np.arange(block)).reshape(50, -1)[:, :n] % n
+                replicates.append(difference(paths[idx]))
+            distribution = np.concatenate(replicates)
+            for label, values, point in (("shanghai", distribution[:, 0], observed[0]),
+                                         ("shenzhen", distribution[:, 1], observed[1]),
+                                         ("mean_of_market_differences", distribution.mean(axis=1), observed.mean())):
+                low, high = np.quantile(values, [.025, .975])
+                rows.append({"sample": sample, "market": label, "candidate": CANDIDATE,
+                             "control": CONTROL, "observations": n, "replicates": len(values),
+                             "block_days": block, "daily_active_correlation": corr,
+                             "sharpe_difference": point, "low_95": low, "high_95": high})
+    pd.DataFrame(rows).to_csv(root / "transfer_uncertainty.csv", index=False, float_format="%.12g")
+    pd.DataFrame(by_year).to_csv(root / "transfer_years.csv", index=False, float_format="%.12g")

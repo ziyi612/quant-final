@@ -7,7 +7,7 @@ import pandas as pd
 from scipy.stats import norm
 from statsmodels.regression.linear_model import OLS
 
-from robustness import CANDIDATE, CONTROL, audit_execution, audit_replication, paired_evidence
+from robustness import CANDIDATE, CONTROL, audit_execution, audit_replication, audit_transfer, paired_evidence
 
 
 def allocation_liquidity(root: Path, params: dict) -> None:
@@ -106,6 +106,7 @@ def main():
     execution = audit_execution(root, daily, params)
     rotation = (audit_replication(root, params, summary["forward_check"])
                 if summary.get("replication_expected") else None)
+    transfer = (audit_transfer(root, summary["transfer_input"], params) if summary.get("transfer_input") else None)
     paired_evidence(daily, annual, root)
     checks = []
     for strategy, d in daily.groupby("strategy", sort=False):
@@ -183,7 +184,8 @@ def main():
                      "trading_observations_peak_to_trough": trough - peak,
                      "qualification": "Market-only descriptive regression, not full factor alpha; CSI300 is a price index."})
     pd.DataFrame(risk).to_csv(root / "risk_episodes_and_beta.csv", index=False, encoding="utf-8-sig", float_format="%.12g")
-    result = {"all_checks_passed": True, "execution": execution, "rotation": rotation, "independent_check_count": len(checks), "checks": checks,
+    result = {"all_checks_passed": True, "execution": execution, "rotation": rotation,
+              "transfer": transfer, "independent_check_count": len(checks), "checks": checks,
               "paired_comparisons": stats, "risk_episodes": risk,
               "limits": ["Reconciles exported results; does not certify historical data vintages or actual exchange fills.",
                          "HAC intervals describe this fixed historical comparison; model family and signal choices were not preregistered before the historical data existed."]}
@@ -194,6 +196,23 @@ def main():
     print(display[display.strategy.isin(["baseline", "research", CONTROL, "peer", CANDIDATE])][
         ["strategy", "annualized_return", "annualized_volatility", "sharpe_rf0", "max_drawdown"]
     ].round(4).to_string(index=False))
+
+    if rotation:
+        runs = pd.read_csv(root / "execution_comparison.csv")
+        chosen = runs[runs.strategy.isin([CONTROL, CANDIDATE]) & runs.execution.eq("staged")
+                      & runs.cost_bps.eq(params["one_way_cost_bps"])]
+        print(f"Validated {rotation['scenarios']} additional execution scenarios.")
+        print("Staged, after trading fees. Carry and cash are partial-year total returns.")
+        print(chosen[["sample", "strategy", "total_return", "annualized_return", "max_drawdown",
+                      "benchmark_total_return"]].round(4).to_string(index=False, na_rep="--"))
+    if transfer:
+        report = pd.read_csv(root / "transfer_comparison.csv")
+        rows = report[report.strategy.isin([CONTROL, CANDIDATE]) & report.cost_bps.eq(15)
+                      & report.terminal.eq("zero")]
+        print(f"Validated {transfer['scenarios']} Shenzhen scenarios with the same trading calendar.")
+        print(rows[["sample", "strategy", "annualized_return", "sharpe_rf0", "max_drawdown"]]
+              .round(4).to_string(index=False))
+        print("Results are historical. Transfer tests share market cycles. See transfer_uncertainty.csv.")
 
 
 if __name__ == "__main__":
