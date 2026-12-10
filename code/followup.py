@@ -31,9 +31,17 @@ CLUSTER = "2024-01-02"
 MONTHLY = ("adv20", "pb", "pe_ttm", "total_mv", "capital_available")
 
 
-def pack(bars: Path, financial: Path, data: Path, destination: Path):
-    with np.load(data/"transfer.npz", allow_pickle=False) as prev:
-        dates = pd.DatetimeIndex(prev["dates"])
+def pack(bars: Path, financial: Path, data: Path, destination: Path, *, chinext=False):
+    source = "chinext.npz" if chinext else "transfer.npz"
+    with np.load(data/source, allow_pickle=False) as prev:
+        if chinext:
+            from persistence import calendar_hash
+            with np.load(data/"market.npz", allow_pickle=False) as calendar:
+                dates = pd.DatetimeIndex(calendar["dates"])
+            if prev["calendar_sha256"].item() != calendar_hash(dates):
+                raise ValueError("Different calendar in the ChiNext base")
+        else:
+            dates = pd.DatetimeIndex(prev["dates"])
         active = prev["last"] == len(dates)-1
         codes = prev["codes"][active]
         overlap_return = prev["returns_e8"][active, -20:]
@@ -59,8 +67,9 @@ def pack(bars: Path, financial: Path, data: Path, destination: Path):
                         **{k: snap[k] for k in MONTHLY})
 
 
-def extend(data: Path):
-    with np.load(data/"transfer.npz", allow_pickle=False) as archive:
+def extend(data: Path, *, chinext=False):
+    source = "chinext.npz" if chinext else "transfer.npz"
+    with np.load(data/source, allow_pickle=False) as archive:
         panel = dict(archive)
     with np.load(data/"market.npz", allow_pickle=False) as archive:
         original, index = archive["dates"], archive["benchmark"]
@@ -68,7 +77,12 @@ def extend(data: Path):
         days = extension["dates"]
         mask = days <= np.datetime64(END)
         extra, extra_index = days[mask], extension["index_close"][mask]
-    path = data/"followup.npz"
+    if chinext:
+        from persistence import calendar_hash
+        if panel.pop("calendar_sha256").item() != calendar_hash(original):
+            raise ValueError("Different calendar in the ChiNext base")
+        panel.update(dates=original, opening=np.full_like(panel["adv20"], np.nan))
+    path = data/("chinext_followup.npz" if chinext else "followup.npz")
     with np.load(path, allow_pickle=False) as archive:
         addition = dict(archive)
     active = panel["last"] == len(original)-1
@@ -96,12 +110,18 @@ def extend(data: Path):
         panel[key] = np.concatenate([panel[key], aligned], axis=1)
     # 此检验只在次日竞价补买，毋须再提供新增月份首日的开盘价。
     panel["opening"] = np.column_stack((panel["opening"], np.full((m, k), np.nan)))
-    bundle, adv, _ = from_arrays(panel, dates, np.r_[index, extra_index], path)
-    prices = second_prices(data/"auctions.npz", "sz", bundle)
+    if chinext:
+        from persistence import growth_auctions
+        prices = growth_auctions(panel, pd.DatetimeIndex(original))
+    bundle, adv, _ = from_arrays(panel, dates, np.r_[index, extra_index], path, chinext=chinext)
+    if not chinext:
+        prices = second_prices(data/"auctions.npz", "sz", bundle)
     opening, status = addition["second_open"], addition["second_status"]
     if (opening.shape != (k, n) or status.shape != opening.shape or np.isinf(opening).any()
             or (opening <= 0).any() or not np.isin(status, [0, 1, 3]).all()
-            or not np.array_equal(np.isfinite(opening), status > 0)):
+            or not np.array_equal(np.isfinite(opening), status > 0)
+            or ((status > 0) & ((new[:, None]+1 < panel["first"][active])
+                                 | (new[:, None]+1 > panel["last"][active]))).any()):
         raise ValueError("Invalid follow-up auction data")
     for i, t in enumerate(new+1):
         quote, flags = np.full(m, np.nan), np.zeros(m, dtype=np.uint8)

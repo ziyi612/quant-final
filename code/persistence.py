@@ -86,19 +86,23 @@ def growth_panel(data, path=None):
         x = dict(src)
     if x.pop("calendar_sha256").item() != calendar_hash(calendar):
         raise ValueError("Calendar differs from the ChiNext extract")
-    days = pd.DatetimeIndex(calendar)
-    _, first = period_indices(days)
-    values, status = x.pop("second_open"), x.pop("second_status")
     x.update(dates=calendar, opening=np.full_like(x["adv20"], np.nan))
     b, adv, _ = from_arrays(x, calendar, levels, path, chinext=True)
+    return b, adv, growth_auctions(x, pd.DatetimeIndex(calendar))
+
+
+def growth_auctions(x, days):
+    """原样本与后续检验共用同一批历史开盘记录。"""
+    _, first = period_indices(days)
+    values, status = x["second_open"], x["second_status"]
     if (len(first) == 0 or first[-1]+1 >= len(days) or not np.array_equal(
             days[first].to_period("M"), days[first+1].to_period("M"))
-            or values.shape != (len(first), len(b.codes)) or status.shape != values.shape
+            or values.shape != (len(first), len(x["codes"])) or status.shape != values.shape
             or not np.isin(status, (0, 1, 3)).all() or (values <= 0).any() or np.isinf(values).any()
             or not np.array_equal(status > 0, np.isfinite(values))
             or ((status > 0) & ((first[:, None]+1 < x["first"]) | (first[:, None]+1 > x["last"]))).any()):
         raise ValueError("Invalid ChiNext second-day auctions")
-    return b, adv, dict(zip(days[first+1], zip(values, status)))
+    return dict(zip(days[first+1], zip(values, status)))
 
 
 MARKETS = ("sh", "sz", "chinext")
