@@ -110,14 +110,17 @@ def extend(data: Path):
     return bundle, adv, prices
 
 
-def study(output: Path, data: Path):
+def study(output: Path, data: Path, *, core_only=False):
     b, adv, prices = extend(data)
     cfg = dict(r.DEFAULT_CONFIG, data_dir=data, backtest_start=START, backtest_end=END)
     full = [s for s in r.build_signals(b, cfg, adv20=adv) if s.execute_index is not None]
     fixed = {spec["strategy"]: spec for spec in r.make_specs(cfg)}
     cluster = b.ipo == np.datetime64(CLUSTER)
     metrics, paths, logs = [], [], []
-    for coverage in ("as_observed", "exclude_short_histories"):
+    comparisons = ("as_observed",) if core_only else ("as_observed", "exclude_short_histories")
+    schedules = ("next_open",) if core_only else ("next_open", "next_close")
+    costs = (cfg["one_way_cost_bps"],) if core_only else (15, 50)
+    for coverage in comparisons:
         signals = []
         for s in full:
             if coverage == "as_observed":
@@ -147,14 +150,20 @@ def study(output: Path, data: Path):
             return state
 
         for name in STYLES:
-            for mode in ("next_open", "next_close"):
-                for cost in (15, 50):
+            for mode in schedules:
+                for cost in costs:
                     spec = dict(fixed[name], cost_bps=cost)
                     run("earlier", earlier, "2017-12-31", spec, mode)
                     state = run("course", course, "2025-12-31", spec, mode)
                     run("cash", recent, END, spec, mode)
                     run("carry", recent, END, spec, mode, state)
     frame = pd.DataFrame(metrics)
+    if core_only:
+        full = frame["sample"].isin(["earlier", "course"])
+        frame.loc[full, "annualized_after_product_fees"] = (
+            (1+frame.loc[full, "total_return_after_product_fees"]) **
+            (cfg["annual_trading_days"]/frame.loc[full, "observations"]) - 1)
+        return frame
     r.save_csv(frame, output/"followup_comparison.csv")
     r.save_csv(pd.concat(paths, ignore_index=True), output/"followup_daily.csv")
     r.save_csv(pd.concat(logs, ignore_index=True), output/"followup_rebalances.csv")

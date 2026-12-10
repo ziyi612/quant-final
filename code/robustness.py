@@ -374,9 +374,40 @@ def audit_transfer(root: Path, expected_input: dict, params: dict) -> dict:
             "max_return_error": max(errors), "passed": True}
 
 
+def window_checks(returns: pd.DataFrame, annual: int, months: int = 36):
+    """滚动窗口衡量跨期一致性。重叠窗口并不独立，删年统计保持原持仓路径不变。"""
+    if (months < 1 or not returns.index.is_monotonic_increasing or returns.index.has_duplicates
+            or not np.isfinite(returns.to_numpy()).all() or (returns <= -1).any().any()):
+        raise ValueError("Bad dated returns for rolling comparison")
+    paired = returns[[CANDIDATE, CONTROL]]
+    calendar = paired.index.to_period("M")
+    periods = calendar.unique()
+    if len(periods) < months or not periods.equals(pd.period_range(periods[0], periods[-1], freq="M")):
+        raise ValueError("Need consecutive months for a rolling comparison")
+    logs = np.log1p(paired)
+
+    def difference(mask):
+        selected = logs.loc[mask]
+        gains = np.expm1(selected.sum().to_numpy()*annual/len(selected))
+        return {"sessions": len(selected), "candidate_annualized": gains[0],
+                "control_annualized": gains[1], "difference": gains[0]-gains[1]}
+
+    rolling, omitted = [], []
+    for i in range(months-1, len(periods)):
+        first, last = periods[i-months+1], periods[i]
+        mask = (calendar >= first) & (calendar <= last)
+        rolling.append({"first_month": str(first), "last_month": str(last), "months": months,
+                        **difference(mask)})
+    for year in paired.index.year.unique():
+        mask = paired.index.year != year
+        if mask.any():
+            omitted.append({"omitted_year": year, **difference(mask)})
+    return rolling, omitted
+
+
 def transfer_evidence(root, shanghai, shenzhen, annual, prefix="transfer"):
     """每次对两地同时抽取同一段交易日，保留市场共同波动，不重复计算样本数。"""
-    rows, by_year = [], []
+    rows, by_year, rolling, omitted = [], [], [], []
     for sample in ("earlier", "course"):
         def paired(table):
             data = table[table["sample"].eq(sample) & table.strategy.isin((CONTROL, CANDIDATE))]
@@ -384,6 +415,11 @@ def transfer_evidence(root, shanghai, shenzhen, annual, prefix="transfer"):
         sh, sz = paired(shanghai), paired(shenzhen)
         if not sh.index.equals(sz.index):
             raise ValueError("Cannot resample markets on different dates")
+        if sample == "course":
+            for name, panel in (("sh", sh), ("sz", sz)):
+                windows, years = window_checks(panel, annual)
+                rolling.extend(dict(market=name, **entry) for entry in windows)
+                omitted.extend(dict(market=name, **entry) for entry in years)
         paths = np.stack([sh.to_numpy(), sz.to_numpy()], axis=1)
         active = paths[:, :, 1]-paths[:, :, 0]
         corr = np.corrcoef(active.T)[0, 1]
@@ -417,6 +453,61 @@ def transfer_evidence(root, shanghai, shenzhen, annual, prefix="transfer"):
                              "sharpe_difference": point, "low_95": low, "high_95": high})
     pd.DataFrame(rows).to_csv(root / f"{prefix}_uncertainty.csv", index=False, float_format="%.12g")
     pd.DataFrame(by_year).to_csv(root / f"{prefix}_years.csv", index=False, float_format="%.12g")
+    pd.DataFrame(rolling).to_csv(root / f"{prefix}_rolling.csv", index=False, float_format="%.12g")
+    pd.DataFrame(omitted).to_csv(root / f"{prefix}_omit_year.csv", index=False, float_format="%.12g")
+
+
+def sleeve_statistics(nav, first, exposure, annual):
+    """按每月首个交易日收盘的净值调整持有比例，月间让现金和持仓自然漂移。"""
+    if (len(first) < 2 or first[0] != 0 or first[-1] >= len(nav)-1
+            or (np.diff(first) <= 0).any() or len(first) != len(exposure)
+            or (nav <= 0).any() or not np.isfinite(nav).all() or not np.isfinite(exposure).all()
+            or (exposure < 0).any() or (exposure > 1+1e-10).any()):
+        raise ValueError("Invalid sleeve schedule or weight")
+    # 第一次调仓收盘为净值起点。每次新比例只影响此后收益，旧比例计至本次收盘。
+    idx = np.arange(1, len(nav))
+    block = np.searchsorted(first, idx, side="left")-1
+    growth = nav[idx]/nav[first[block]]
+    relative = 1 + exposure[block]*(growth-1)
+    endings = relative[np.r_[first[1:], len(nav)-1]-1]
+    wealth = relative*np.r_[1., np.cumprod(endings)[:-1]][block]
+    daily = wealth/np.r_[1., wealth[:-1]]-1
+    vol = daily.std(ddof=1)
+    drawdown = wealth/np.maximum.accumulate(np.r_[1., wealth])[1:]-1
+    return {"annualized_return": wealth[-1]**(annual/len(daily))-1,
+            "sharpe_rf0": daily.mean()/vol*np.sqrt(annual) if vol > 0 else np.nan,
+            "max_drawdown": drawdown.min()}
+
+
+def timing_diagnostic(root, paths, logs, annual):
+    """同一选股组合上诊断仓位时点。固定均值和循环移位包含事后信息，仅作对照。
+
+    基础组合已经扣除其成交费。仓位层不另收成本，不模拟真实执行、容量和持股反馈，
+    因此本表与逐单回测分开，移位名次也不是独立抽样的显著性检验。
+    """
+    rows = []
+    for market in ("sh", "sz"):
+        for sample in ("earlier", "course"):
+            key = (market, sample, "peer", "next_open", 15)
+            daily = paths[key].reset_index(drop=True)
+            orders = logs[market, sample, CANDIDATE, "next_open", 15]
+            first = pd.Index(daily.date).get_indexer(orders.date)
+            targets = orders.target.to_numpy()
+            prices = daily.nav.to_numpy()
+            checks = [("whole_sleeve", None, np.ones_like(targets)),
+                      ("mean_exposure_ex_post", None, np.full_like(targets, targets.mean())),
+                      ("one_month_late", None, np.r_[1., targets[:-1]])]
+            checks.extend(("observed" if delay == 0 else "circular_placebo", delay, np.roll(targets, delay))
+                          for delay in range(len(targets)))
+            for mode, shift, weights in checks:
+                result = sleeve_statistics(prices, first, weights, annual)
+                if mode == "whole_sleeve":
+                    expected = (prices[-1]/prices[0])**(annual/(len(prices)-1))-1
+                    np.testing.assert_allclose(result["annualized_return"], expected, atol=1e-12, rtol=0)
+                rows.append({"market": market, "sample": sample, "method": mode,
+                             "shift_months": shift, "first_close": daily.date.iloc[0],
+                             "sessions_after_entry": len(prices)-1, "mean_target": weights.mean(), **result})
+    pd.DataFrame(rows).to_csv(root/"timing_diagnostic.csv", index=False, float_format="%.12g")
 
 
 def audit_settlement(root: Path, expected_input: dict, params: dict) -> dict:
@@ -493,6 +584,7 @@ def audit_settlement(root: Path, expected_input: dict, params: dict) -> dict:
             np.testing.assert_allclose([row.annualized_return, row.annualized_after_product_fees, row.sharpe_rf0],
                                        [(nav[-1]/nav0)**(annual/len(ret))-1, product**(annual/len(ret))-1,
                                         np.sqrt(annual)*ret.mean()/ret.std(ddof=1)], atol=1e-9, rtol=0)
+    timing_diagnostic(root, paths, logs, annual)
     decomposition = []
     for k, g in summary.groupby(["market", "sample", "execution", "cost_bps"]):
         market, sample, mode, fee = k
@@ -510,3 +602,63 @@ def audit_settlement(root: Path, expected_input: dict, params: dict) -> dict:
     transfer_evidence(root, same[same.market.eq("sh")], same[same.market.eq("sz")], annual, prefix="settlement")
     return {"scenarios": len(summary), "daily_rows": len(daily), "rebalances": len(trades),
             "max_cash_error": max_error, "passed": True}
+
+
+def audit_impact(root: Path, params: dict, source_sha: str):
+    """核对每个压力情景的资金、成交费用和市值，并以零冲击逐日匹配两日执行主表。"""
+    import json
+
+    meta = json.loads((root/"impact.json").read_text(encoding="utf-8"))
+    summary = pd.read_csv(root/"impact_comparison.csv")
+    daily = pd.read_csv(root/"impact_daily.csv", parse_dates=["date"])
+    reference = pd.read_csv(root/"settlement_daily.csv", parse_dates=["date"])
+    reference = reference[reference["sample"].eq("course") & reference.execution.eq("next_open")
+                          & reference.cost_bps.eq(params["one_way_cost_bps"])]
+    keys = ["market", "strategy", "capital_rmb", "kappa"]
+    paths = dict(iter(daily.groupby(keys)))
+    expected = {(market, strategy, size, coefficient)
+                for market in ("sh", "sz") for strategy in (CANDIDATE, CONTROL)
+                for size in (50_000_000, 100_000_000, 300_000_000) for coefficient in (0., .5, 1.)}
+    if (meta["source_sha256"] != source_sha or len(summary) != meta["scenarios"]
+            or set(paths) != expected or set(summary.set_index(keys).index) != expected
+            or summary.duplicated(keys).any() or daily.duplicated(keys+["date"]).any()
+            or not np.isfinite(daily.select_dtypes("number").to_numpy()).all()
+            or (daily[["cash_before", "reserved", "sold", "bought", "cash", "buy_impact", "sell_impact"]]
+                < -1e-10).any().any() or (daily.nav <= 0).any() or (daily.reserved > daily.cash_before+1e-10).any()
+            or (summary.max_participation > params["capacity_participation"]+1e-10).any()):
+        raise ValueError("Incomplete or infeasible size-dependent cost scenarios")
+    annual = params["annual_trading_days"]
+    errors = []
+    for key, row in summary.set_index(keys).iterrows():
+        market, name, capital, coefficient = key
+        d = paths[key]
+        baseline = reference[reference.market.eq(market) & reference.strategy.eq(name)]
+        if not pd.DatetimeIndex(d.date).equals(pd.DatetimeIndex(baseline.date)):
+            raise ValueError("Cost scenario calendar differs from baseline")
+        if coefficient == 0.:
+            if d.buy_impact.abs().max() > 1e-12 or d.sell_impact.abs().max() > 1e-12:
+                raise ArithmeticError("A zero coefficient produced impact")
+            if capital == params["initial_capital_rmb"]:
+                fields = ["bought", "sold", "trading_cost", "cash", "nav"]
+                np.testing.assert_allclose(d[fields], baseline[fields], rtol=0, atol=1e-10)
+                errors.append(float(np.max(np.abs(d.nav.to_numpy()-baseline.nav.to_numpy()))))
+        rate = params["one_way_cost_bps"]/10000
+        notional = d.bought+d.sold
+        impact = d.buy_impact+d.sell_impact
+        expected_cost = notional*rate+impact
+        if (d.bought*(1+rate)+d.buy_impact > d.reserved+1e-10).any():
+            raise ArithmeticError("Unfunded impact charge")
+        np.testing.assert_allclose(expected_cost, d.trading_cost, atol=1e-10, rtol=0)
+        np.testing.assert_allclose(d.cash, 1+(d.sold-d.bought-expected_cost).cumsum(), atol=1e-9, rtol=0)
+        np.testing.assert_allclose(d.nav, d.close_before_trades+d.intraday-expected_cost, atol=1e-9, rtol=0)
+        nav = d.nav.to_numpy()
+        ret = nav/np.r_[1., nav[:-1]]-1
+        dd = (nav/np.maximum.accumulate(np.r_[1., nav])[1:]-1).min()
+        np.testing.assert_allclose([row.traded_rmb, row.impact_rmb, row.total_cost_rmb],
+                                   [capital*notional.sum(), capital*impact.sum(), capital*expected_cost.sum()],
+                                   rtol=1e-9, atol=.01)
+        np.testing.assert_allclose([row.average_extra_bps, row.annualized_return, row.max_drawdown, row.sharpe_rf0],
+                                   [impact.sum()/notional.sum()*10000, nav[-1]**(annual/len(nav))-1,
+                                    dd, ret.mean()*np.sqrt(annual)/ret.std(ddof=1)], rtol=0, atol=1e-9)
+    return {"scenarios": len(paths), "matched_reference_paths": len(errors),
+            "max_zero_impact_nav_error": max(errors), "passed": True}

@@ -7,6 +7,7 @@
 # ///
 """沪深多因子回测。安装上列依赖后在项目根目录运行 python run.py，无需联网获取行情。
 
+python run.py --core-only         只复算沪深核心对照，输出 results_core/study_overview.csv
 python run.py --with-figures      同时生成原课程图表
 python run.py --legacy-limits     复核原报告中按未复权昨收判断涨跌停的对照
 python -m unittest discover -s tests  检查关键边界和时序
@@ -24,8 +25,14 @@ close_target 用成交收盘价定金额，signal_units 用前一日份额并允
 settlement_comparison.csv 另列现金到账后再下单的两日成交检验，next_open 在第二个交易日开盘补买，
 next_close 在收盘补买。settlement_decomposition.csv 以四组对照分解选股和仓位的收益差异。
 settlement_uncertainty.csv 和 transfer_uncertainty.csv 对沪深同一时段同步抽样，保留共同市场波动。
+settlement_rolling.csv 逐月滚动比较连续 36 个月，窗口彼此重叠。settlement_omit_year.csv
+从已有收益路径中依次剔除一年，用于检查单一年份的影响，期间不重新拟合或重置仓位。
+timing_diagnostic.csv 固定选股组合，在首个成交日收盘后比较广度信号、滞后信号及事后等均值
+和循环移位对照。该表不额外收取仓位调整成本，不可用移位结果挑选交易规则。
 followup_comparison.csv 是深市后续检验。as_observed 保留当时有报价的股票，exclude_short_histories
 排除 19 只历史不足的股票。为避免把集中缺报价当成退市，深市检验在 2026 年 6 月 2 日截止。
+impact_comparison.csv 按第八讲的平方根冲击模型，分别模拟 5,000 万、1 亿和 3 亿元初始资金。
+在每边 15 个基点基础上另加冲击成本。κ 取 0、0.5、1 作为压力假设，未用实盘成交估计。
 历史比较已用于研究，不能据此保证未来表现。
 """
 import argparse
@@ -35,6 +42,29 @@ import sys
 from pathlib import Path
 
 
+def core_study(project: Path, data: Path, output: Path):
+    """直接按指定规则回放两个股票池，不读任何已有结果。"""
+    import io
+    import pandas as pd
+
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(project / "code"))
+    from followup import study as later_study
+    from research import DEFAULT_CONFIG
+    from settlement import study_market
+    from validate_results import overview_table
+
+    output.mkdir(parents=True, exist_ok=True)
+    print("Replaying core portfolios from offline inputs...", flush=True)
+    sh = study_market(data, data/"auctions.npz", "sh", core_only=True)[0]
+    sz = later_study(output, data, core_only=True).assign(market="sz")
+    full = pd.concat([sh, sz], ignore_index=True)
+    # 与完整流程读回中间表时保持同一输出精度。
+    table = pd.read_csv(io.StringIO(full.to_csv(index=False, float_format="%.12g")))
+    overview_table(output, DEFAULT_CONFIG, table)
+    print(f"Core results saved to {(output / 'study_overview.csv').resolve()}")
+
+
 def main() -> None:
     project = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -42,6 +72,7 @@ def main() -> None:
     parser.add_argument("--data-dir", type=Path, help="含 market.npz 或原始课程宽表的目录")
     parser.add_argument("--benchmark-path", type=Path, help="可选的沪深 300 收盘价文件")
     parser.add_argument("--output-dir", type=Path, help="本地计算结果的保存目录")
+    parser.add_argument("--core-only", action="store_true", help="仅回放默认规则的核心对照")
     parser.add_argument("--with-figures", action="store_true")
     parser.add_argument("--legacy-limits", action="store_true")
     args = parser.parse_args()
@@ -53,6 +84,11 @@ def main() -> None:
         for name in ("market.npz", "forward.npz", "transfer.npz", "auctions.npz", "followup.npz"):
             if not (data / name).is_file():
                 raise FileNotFoundError(f"Missing input in the default study: {name}")
+    if args.core_only:
+        if args.legacy_limits or args.with_figures or args.config or args.benchmark_path:
+            parser.error("--core-only uses the fixed comparison rules. Use the full run for custom studies.")
+        core_study(project, data, args.output_dir or project/"results_core")
+        return
     research = [*python, code / "research.py", "--output-dir", output]
     for flag, value in (("--config", args.config), ("--data-dir", args.data_dir),
                         ("--benchmark-path", args.benchmark_path)):

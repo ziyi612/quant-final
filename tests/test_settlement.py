@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT/"code"))
 
 import research as r
 from market_data import Bundle
-from settlement import match_buy, replay, reserve_buy
+from settlement import Impact, match_buy, replay, reserve_buy
 
 
 class SettlementTests(unittest.TestCase):
@@ -29,6 +29,32 @@ class SettlementTests(unittest.TestCase):
         self.assertEqual(cost.sum(), 8.)
         with self.assertRaises(ArithmeticError):
             match_buy(replace(reserved, cash_available=1.), ceiling, np.ones(2, bool), 0.)
+
+    def test_square_root_charge_uses_fill_size_on_each_side(self):
+        # 100 万/400 万元成交量，对应 ADV 的 1%/4%。冲击总金额相差八倍。
+        model = Impact.build(np.array([.02, .02]), np.full(2, .05), .05, .5)
+        small = model.charge(np.array([.01, 0.]))
+        large = model.charge(np.array([0., .04]))
+        self.assertAlmostEqual(small, .5*.02*.01*np.sqrt(.01))
+        self.assertAlmostEqual(large, 8*small)
+        self.assertAlmostEqual(model.charge(np.array([.01, .04])), small+large)
+        with self.assertRaises(ArithmeticError):
+            model.charge(np.array([.051, 0.]))
+        with self.assertRaises(ValueError):
+            Impact.build(np.array([np.nan, .02]), np.full(2, .05), .05, 1.)
+
+    def test_impact_bound_is_reserved_even_at_first_auction(self):
+        model = Impact.build(np.full(2, .04), np.full(2, .1), .05, 1.)
+        cash, fee = .1, .0015
+        order = reserve_buy(np.ones(2), np.full(2, 1.1), cash, model.limit, fee, model)
+        _, paid = match_buy(order, np.array([1.1, 1.1]), np.ones(2, bool), fee)
+        self.assertAlmostEqual(order.reserve, cash)
+        self.assertLessEqual(paid.sum()*(1+fee)+model.charge(paid), cash+1e-12)
+        self.assertLess(paid.sum(), cash/(1+fee))
+
+    def test_missing_volatility_with_no_capacity_costs_nothing(self):
+        model = Impact.build(np.array([np.nan]), np.zeros(1), .05, 1.)
+        self.assertEqual(model.charge(np.zeros(1)), 0.)
 
     def flip(self, *, cash=0., sale=True, day2_open=1., day2_close=1., mode="next_open", limit=1.5):
         dates = pd.DatetimeIndex(["2025-12-31", "2026-01-05", "2026-01-06"])

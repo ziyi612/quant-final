@@ -7,7 +7,8 @@ import pandas as pd
 from scipy.stats import norm
 from statsmodels.regression.linear_model import OLS
 
-from robustness import CANDIDATE, CONTROL, audit_execution, audit_replication, audit_settlement, audit_transfer, paired_evidence
+from robustness import (CANDIDATE, CONTROL, audit_execution, audit_impact, audit_replication,
+                        audit_settlement, audit_transfer, paired_evidence)
 
 
 def allocation_liquidity(root: Path, params: dict) -> None:
@@ -91,7 +92,10 @@ def study_overview(root: Path, params: dict):
     follow = pd.read_csv(root/"followup_comparison.csv")
     new = follow[follow.coverage.eq("as_observed") & follow["sample"].isin(("cash", "carry"))].copy()
     new["market"] = "sz"
-    full = pd.concat([history, new], ignore_index=True)
+    return overview_table(root, params, pd.concat([history, new], ignore_index=True))
+
+
+def overview_table(root: Path, params: dict, full: pd.DataFrame):
     selected = full[full.execution.eq("next_open") & full.cost_bps.eq(params["one_way_cost_bps"])]
     rows = []
     measures = ["total_return", "total_return_after_product_fees", "annualized_return",
@@ -150,6 +154,8 @@ def main():
     transfer = (audit_transfer(root, summary["transfer_input"], params) if summary.get("transfer_input") else None)
     settlement = (audit_settlement(root, summary["settlement_input"], params)
                   if summary.get("settlement_input") else None)
+    impact = (audit_impact(root, params, manifest["source_sha256"]["settlement.py"])
+              if settlement else None)
     followup = None
     if summary.get("followup_input"):
         from followup import audit
@@ -233,7 +239,7 @@ def main():
                      "qualification": "Market-only descriptive regression, not full factor alpha; CSI300 is a price index."})
     pd.DataFrame(risk).to_csv(root / "risk_episodes_and_beta.csv", index=False, encoding="utf-8-sig", float_format="%.12g")
     result = {"all_checks_passed": True, "execution": execution, "rotation": rotation,
-              "transfer": transfer, "settlement": settlement, "followup": followup, "overview": overview,
+              "transfer": transfer, "settlement": settlement, "followup": followup, "overview": overview, "impact": impact,
               "independent_check_count": len(checks), "checks": checks,
               "paired_comparisons": stats, "risk_episodes": risk,
               "limits": ["Reconciles exported results; does not certify historical data vintages or actual exchange fills.",
@@ -271,6 +277,9 @@ def main():
                         "annualized_after_product_fees", "max_drawdown", "benchmark_total_return"]]
               .round(4).to_string(index=False, na_rep="--"))
 
+    if impact:
+        print(f"Validated {impact['scenarios']} size and impact scenarios. "
+              "Impact coefficients are hypothetical. See impact_comparison.csv.")
     if followup:
         later = pd.read_csv(root/"followup_comparison.csv")
         chosen = later[later.coverage.eq("as_observed") & later.cost_bps.eq(15)

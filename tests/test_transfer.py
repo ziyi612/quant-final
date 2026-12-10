@@ -15,6 +15,36 @@ from replication import portfolio_models, predict, simulate
 from transfer import START, load_panel, period_indices
 
 
+class WindowTests(unittest.TestCase):
+    def test_sleeve_changes_only_after_execution_close(self):
+        from robustness import sleeve_statistics
+        prices = np.array([2., 3., 4., 2., 1.])
+        first = np.array([0, 2])
+        late = sleeve_statistics(prices, first, np.array([0., 1.]), 4)
+        self.assertAlmostEqual(late["annualized_return"], -.75)
+        self.assertAlmostEqual(late["max_drawdown"], -.75)
+        early = sleeve_statistics(prices, first, np.array([1., 0.]), 4)
+        self.assertAlmostEqual(early["annualized_return"], 1.)
+        self.assertAlmostEqual(early["max_drawdown"], 0.)
+        # 半仓时只在两个月初恢复到 50%，不做每日再平衡。
+        half = sleeve_statistics(prices, first, np.array([.5, .5]), 4)
+        self.assertAlmostEqual(half["annualized_return"], 1.5*.625-1)
+        with self.assertRaisesRegex(ValueError, "sleeve"):
+            sleeve_statistics(prices, first, np.array([1., 1.05]), 4)
+
+    def test_rolling_uses_all_days_and_omission_preserves_compounding(self):
+        from robustness import CANDIDATE, CONTROL, window_checks
+        idx = pd.to_datetime(["2023-11-01", "2023-11-15", "2023-12-05", "2024-01-08"])
+        gains = pd.DataFrame({CANDIDATE: [.1, -.1, .05, .2], CONTROL: [0., 0., 0., .1]}, index=idx)
+        windows, omission = window_checks(gains, annual=3, months=2)
+        self.assertEqual(len(windows), 2)
+        self.assertEqual(windows[0]["sessions"], 3)
+        self.assertAlmostEqual(windows[0]["candidate_annualized"], 1.1*.9*1.05-1)
+        self.assertAlmostEqual(omission[0]["difference"], 1.2**3-1.1**3)
+        with self.assertRaisesRegex(ValueError, "consecutive"):
+            window_checks(gains.drop(idx[2]), annual=3, months=2)
+
+
 class TransferTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -77,6 +77,31 @@ def second_prices(path, exchange, bundle):
 
 
 @dataclass(frozen=True)
+class Impact:
+    """第八讲的平方根冲击。单次冲击金额为 κσ × 成交额 × √(成交额/ADV)。
+
+    限额和实际成交额都以初始净值为单位。冲击系数是情景假设，未用逐笔成交估计。
+    """
+    rate_cap: np.ndarray
+    limit: np.ndarray
+
+    @classmethod
+    def build(cls, daily_vol, limits, participation, coefficient):
+        risk = np.where(limits > 0, daily_vol, 0.)
+        if (not 0 < participation <= 1 or coefficient < 0 or not np.isfinite(coefficient)
+                or not np.isfinite(risk).all() or (risk < 0).any()
+                or not np.isfinite(limits).all() or (limits < 0).any()):
+            raise ValueError("Invalid volatility, impact or liquidity inputs")
+        return cls(coefficient*risk*np.sqrt(participation), limits)
+
+    def charge(self, fills):
+        if (fills > self.limit+1e-12).any() or (fills < 0).any() or not np.isfinite(fills).all():
+            raise ArithmeticError("Invalid per-auction participation")
+        fraction = np.divide(fills, self.limit, out=np.zeros_like(fills), where=self.limit > 0)
+        return float(fills @ (self.rate_cap*np.sqrt(fraction)))
+
+
+@dataclass(frozen=True)
 class ReservedBuy:
     units: np.ndarray
     ceiling: np.ndarray
@@ -84,7 +109,7 @@ class ReservedBuy:
     reserve: float
 
 
-def reserve_buy(request, ceiling, cash, remaining, fee):
+def reserve_buy(request, ceiling, cash, remaining, fee, impact=None):
     """委托数量只依赖上次收盘后已知的目标、价格上界、参与限额和现金。"""
     if (cash < -1e-12 or fee < 0 or (remaining < -1e-12).any()
             or (request < 0).any() or (ceiling < 0).any()
@@ -93,10 +118,13 @@ def reserve_buy(request, ceiling, cash, remaining, fee):
         raise ValueError("Invalid settlement inputs")
     max_units = np.divide(np.maximum(remaining, 0.), ceiling, out=np.zeros_like(request), where=ceiling > 0)
     qty = np.minimum(request, max_units)
-    quote = (qty @ ceiling)*(1+fee)
+    # 以全部参与额度对应的最坏费率预留，不把事后实际冲击用于事前定量。
+    bound = ceiling*(1+fee+impact.rate_cap) if impact is not None else None
+    quote = qty @ bound if bound is not None else (qty @ ceiling)*(1+fee)
     if quote > 0:
         qty *= min(1., max(cash, 0.)/quote)
-    return ReservedBuy(qty, ceiling, cash, float((qty @ ceiling)*(1+fee)))
+    reserved = qty @ bound if bound is not None else (qty @ ceiling)*(1+fee)
+    return ReservedBuy(qty, ceiling, cash, float(reserved))
 
 
 def match_buy(order, price, can_buy, fee):
@@ -126,6 +154,9 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None):
     units, cash = (np.zeros(len(b.codes)), 1.) if initial is None else (initial[0].copy(), initial[1])
     previous = float(cash + units @ b.marks[start-1])
     fee = spec["cost_bps"]/10000
+    coefficient = spec.get("impact_coefficient", 0.)
+    if not np.isfinite(coefficient) or coefficient < 0:
+        raise ValueError("Impact coefficient must be finite and nonnegative")
     star = np.char.startswith(b.codes, "688") | np.char.startswith(b.codes, "689")
     upper = np.where(star, 1.2, 1.1)
     daily, records = [], []
@@ -138,7 +169,10 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None):
             target = np.zeros_like(units)
             target[selected] = weights
             orders = plan(units, cash, b.marks[i-1], target, limits, upper)
-            first_buy = reserve_buy(orders.buy, orders.ceiling, cash, limits, fee)
+            exposed = (orders.buy > 0) | (orders.sell > 0)
+            impact = (Impact.build(np.where(exposed, signal.volatility, 0.), limits, cfg["capacity_participation"], coefficient)
+                      if coefficient else None)
+            first_buy = reserve_buy(orders.buy, orders.ceiling, cash, limits, fee, impact)
             sell_order = np.minimum(orders.sell, np.divide(limits, orders.ceiling,
                                     out=np.zeros_like(units), where=orders.ceiling > 0))
             base_nav = previous
@@ -146,7 +180,7 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None):
         units[ended] = 0.
         mark = b.marks[i]
         pre = float(cash + units @ mark)
-        bought = sold = intraday = reserved = 0.
+        bought = sold = intraday = reserved = buy_impact = sell_impact = 0.
         cash_before = cash
         if i in schedule:
             can_buy, can_sell = r.trade_masks(b, i, cfg)
@@ -156,11 +190,13 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None):
             sold, bought = float(proceeds.sum()), float(paid1.sum())
             units += accepted - released
             # 到这里才收到首日卖出的回款。第二笔委托完全在本次收盘后定量。
-            cash = max(0., cash - bought*(1+fee)) + sold*(1-fee)
+            if impact is not None:
+                buy_impact, sell_impact = impact.charge(paid1), impact.charge(proceeds)
+            cash = max(0., cash - bought*(1+fee) - buy_impact) + sold*(1-fee) - sell_impact
             reserved = first_buy.reserve
             notional1 = paid1+proceeds
             remaining = np.maximum(orders.buy-accepted, 0.)
-            second_buy = reserve_buy(remaining, mark*upper, cash, limits-notional1, fee)
+            second_buy = reserve_buy(remaining, mark*upper, cash, limits-notional1, fee, impact)
         elif i-1 in schedule:
             relative, flags = prices[date]
             if flags is None:
@@ -184,7 +220,9 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None):
             reserved = second_buy.reserve
             intraday = float(filled @ mark - bought)
             units += filled
-            cash = max(0., cash-bought*(1+fee))
+            if impact is not None:
+                buy_impact = impact.charge(paid2)
+            cash = max(0., cash-bought*(1+fee)-buy_impact)
             total = notional1+paid2
             if (total > limits+1e-12).any() or (accepted+filled > orders.buy+1e-12).any():
                 raise ArithmeticError("Two-day order exceeded original units or participation")
@@ -197,7 +235,9 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None):
                             "first_buys": paid1.sum(), "first_sales": proceeds.sum(), "second_buys": bought,
                             "turnover": total.sum()/(2*base_nav), "max_participation": participation.max(),
                             "fills": int((notional1 > 1e-12).sum()+(paid2 > 1e-12).sum())})
-        cost = (bought+sold)*fee
+        cost = (bought+sold)*fee + buy_impact + sell_impact
+        if bought*(1+fee)+buy_impact > reserved+1e-11 or sold*(1-fee) < sell_impact-1e-11:
+            raise ArithmeticError("Insufficient reservation for size-dependent costs")
         nav = float(cash + units @ mark)
         if (not np.isfinite(nav) or nav <= 0 or cash < -1e-11 or (units < -1e-11).any()
                 or abs(nav - (pre+intraday-cost)) > 1e-10 or abs(cash_before+sold-bought-cost-cash) > 1e-10):
@@ -206,11 +246,13 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None):
                       "cash_before": cash_before, "reserved": reserved, "bought": bought,
                       "sold": sold, "intraday": intraday, "trading_cost": cost, "nav": nav,
                       "return_net": nav/previous-1, "cash": cash, "holdings": int((units > 0).sum())})
+        if "impact_coefficient" in spec:
+            daily[-1].update(buy_impact=buy_impact, sell_impact=sell_impact)
         previous = nav
     return pd.DataFrame(daily), pd.DataFrame(records), (units, cash)
 
 
-def study_market(root, path, market):
+def study_market(root, path, market, *, core_only=False):
     import research as r
     from adaptive import Forecast, peer_score
     from continuation import extend_bundle, read_extension
@@ -261,9 +303,11 @@ def study_market(root, path, market):
         return state
 
     fixed = {item["strategy"]: item for item in r.make_specs(cfg)}
-    for mode in ("next_open", "next_close"):
+    schedules = ("next_open",) if core_only else ("next_open", "next_close")
+    costs = (cfg["one_way_cost_bps"],) if core_only else (15, 50)
+    for mode in schedules:
         for name in STYLES:
-            for fee in (15, 50):
+            for fee in costs:
                 spec = dict(fixed[name], cost_bps=fee)
                 run("earlier", b, earlier, fc, spec, mode)
                 state = run("course", b, course, fc, spec, mode)
@@ -290,6 +334,57 @@ def study(output, data, panel):
                    "No queue priority, actual broker execution or guaranteed market liquidity."})
 
 
+def stress_market(data, market):
+    """在 2018 至 2025 年同时改变初始资金和冲击系数。选股、时点、费率及参与上限均保持不变。"""
+    import research as r
+    from adaptive import Forecast, peer_score
+    from market_data import load_bundle
+    from replication import summarize
+    from transfer import load_panel
+
+    cfg = dict(r.DEFAULT_CONFIG, data_dir=data)
+    if market == "sh":
+        b, adv = load_bundle(cfg), None
+    else:
+        b, adv, _ = load_panel(data/"transfer.npz", data/"market.npz")
+    prices = second_prices(data/"auctions.npz", market, b)
+    signals = [s for s in r.build_signals(b, cfg, adv20=adv) if s.execute_index is not None]
+    forecasts = {s.index: Forecast({"peer5": peer_score(b, s)}, {}, np.nan) for s in signals}
+    specs = {s["strategy"]: s for s in r.make_specs(cfg)}
+    summary, ledger = [], []
+    for name in (CONTROL, CANDIDATE):
+        for capital in (50_000_000, 100_000_000, 300_000_000):
+            for k in (0., .5, 1.):
+                spec = dict(specs[name], initial_capital=capital, impact_coefficient=k)
+                d, trades, _ = replay(b, signals, forecasts, spec, cfg, prices, "next_open")
+                keys = {"market": market, "strategy": name, "capital_rmb": capital, "kappa": k}
+                amount = d.bought+d.sold
+                impact = d.buy_impact+d.sell_impact
+                summary.append({**keys, **summarize(d, trades, b, cfg, True, False),
+                                "base_cost_bps": spec["cost_bps"], "traded_rmb": amount.sum()*capital,
+                                "impact_rmb": impact.sum()*capital,
+                                "average_extra_bps": impact.sum()/amount.sum()*10000,
+                                "total_cost_rmb": d.trading_cost.sum()*capital})
+                ledger.append(d.assign(**keys))
+    return pd.DataFrame(summary), pd.concat(ledger, ignore_index=True)
+
+
+def stress(output, data):
+    from research import save_csv, write_json
+    from market_data import sha256
+    runs = [stress_market(data, m) for m in ("sh", "sz")]
+    summary, daily = [pd.concat(x, ignore_index=True) for x in zip(*runs)]
+    save_csv(summary, output/"impact_comparison.csv")
+    save_csv(daily, output/"impact_daily.csv")
+    write_json(output/"impact.json", {
+        "scenarios": len(summary), "source_sha256": sha256(Path(__file__)),
+        "cost": "15 bps plus kappa times signal-day trailing volatility times square root of the "
+                "auction amount divided by trailing 20-session ADV. Both sides and both sessions are charged.",
+        "limits": "Kappa is an uncalibrated stress assumption. It may overlap the base fee. "
+                  "No recalibration to the 2026 follow-up. Fill quantities are constrained by cash."})
+    return summary
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -306,3 +401,5 @@ if __name__ == "__main__":
     else:
         print("Testing fully reserved first-close orders and second-day purchases...", flush=True)
         study(a.output, a.data, a.panel)
+        print("Testing capital, auction impact and pre-funded cost reserves...", flush=True)
+        stress(a.output, a.data)
