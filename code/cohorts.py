@@ -32,23 +32,35 @@ RULES = ("original", "reserve")
 KEYS = ["market", "capital_rmb", "cost_bps", "year"]
 
 
-def prepare(data, market):
+def prepare(data, market, *, followup=False):
     cfg = dict(r.DEFAULT_CONFIG, data_dir=data, backtest_start=START)
     old, history_adv, past_quotes = load_history(data/"history.npz", market)
-    if market == "sh":
-        panel, adv = load_bundle(cfg), None
+    hist = dict(cfg, backtest_start=FIRST, backtest_end=LAST)
+    past = [s for s in r.build_signals(old, hist, adv20=history_adv) if s.execute_index is not None]
+    yield old, past, scores(old, past), past_quotes
+    if followup:
+        from liquidation import market_inputs
+        panel, recent, quotes = market_inputs(data, market)
     else:
-        panel, adv, _ = load_panel(data/"transfer.npz", data/"market.npz")
-    quotes = second_prices(data/"auctions.npz", market, panel)
-    for b, amounts, prices, start in ((old, history_adv, past_quotes, FIRST), (panel, adv, quotes, START)):
-        signals = [s for s in r.build_signals(b, dict(cfg, backtest_start=start), adv20=amounts)
-                   if s.execute_index is not None]
-        yield b, signals, scores(b, signals), prices
+        if market == "sh":
+            panel, adv = load_bundle(cfg), None
+        else:
+            panel, adv, _ = load_panel(data/"transfer.npz", data/"market.npz")
+        quotes = second_prices(data/"auctions.npz", market, panel)
+        recent = [s for s in r.build_signals(panel, cfg, adv20=adv) if s.execute_index is not None]
+    yield panel, recent, scores(panel, recent), quotes
 
 
 def account(inputs, spec, policy, year=None):
     """先用执行日截取每个区间，再初始化独立账户。跨库时不清仓，不重复计算预热行情。"""
     start, stop = (FIRST, "2025-12-31") if year is None else (f"{year}-01-01", f"{year+2}-12-31")
+    d, t = replay_period(inputs, spec, policy, start, stop)
+    cfg = dict(r.DEFAULT_CONFIG, initial_capital_rmb=spec["initial_capital"])
+    return summarize(d, t, cfg, "long"), d.set_index("date").return_net
+
+
+def replay_period(inputs, spec, policy, start, stop):
+    """交易日期决定归属月份。只在区间起点初始化账户，日账和调仓表供独立归因。"""
     months = pd.period_range(start, stop, freq="M")
     initial, previous = None, None
     days, trades = [], []
@@ -80,8 +92,7 @@ def account(inputs, spec, policy, year=None):
         raise ValueError("Incomplete or overlapping account sessions")
     check_bounds(t, policy, cfg)
     check_funding(d, t, first, spec["cost_bps"], 1., 1.)
-    stats = summarize(d, t, cfg, "long")
-    return stats, d.set_index("date").return_net
+    return d, t
 
 
 def compare(accounts):

@@ -88,11 +88,109 @@ def project(target, held, capacity, cap, reserve):
     return plan, floor, ceiling
 
 
+def minimum_turnover(plan, held, floor, ceiling, primary, backup):
+    """保留两组预算，先最小化换手，再尽量贴近原逆波动率比例。金额按期初净值归一化。
+
+    clip(held, floor, ceiling) 是满足强制交易后的仓位。每组达到指定总额至少还需要
+    交易该总额和组内现仓的差值。达到下界时，除强制卖出外该组只能净买或只能净卖。
+    每个证券的新委托都不得越过原计划或把买单改成卖单。
+    """
+    arrays = (plan, held, floor, ceiling, primary, backup)
+    if (plan.ndim != 1 or not all(x.shape == plan.shape and np.isfinite(x).all()
+                                  and (x >= 0).all() for x in arrays)
+            or (floor > held).any() or (plan < floor).any() or (plan > ceiling).any()
+            or ((primary > 0) & (backup > 0)).any()):
+        raise ValueError("Invalid trade bounds or overlapping lists")
+    outside = (primary == 0) & (backup == 0)
+    if (plan[outside] != floor[outside]).any():
+        raise ValueError("Holdings outside both lists must exit up to the sell limit")
+    result = plan.copy()
+    lower_bound = np.abs(held[outside]-plan[outside]).sum()
+    for weights in (primary, backup):
+        use = weights > 0
+        if not use.any():
+            continue
+        proposed = plan[use]
+        anchor = np.minimum(held[use], ceiling[use])
+        gap = proposed.sum()-anchor.sum()
+        lower_bound += (held[use]-anchor).sum()+abs(gap)
+        if abs(gap) <= 1e-12:
+            result[use] = anchor
+        else:
+            lower = anchor if gap > 0 else np.minimum(anchor, proposed)
+            upper = anchor if gap < 0 else np.maximum(anchor, proposed)
+            result[use] = distribute(weights[use], lower, upper, proposed.sum())
+        if abs(result[use].sum()-proposed.sum()) > 1e-10:
+            raise ArithmeticError("Budget changed within a priority group")
+    before = np.abs(plan-held).sum()
+    after = np.abs(result-held).sum()
+    if (abs(after-lower_bound) > 1e-10 or after > before+1e-10
+            or (result < np.minimum(plan, held)-1e-12).any()
+            or (result > np.maximum(plan, held)+1e-12).any()
+            or (result < floor-1e-12).any() or (result > ceiling+1e-12).any()):
+        raise ArithmeticError("Trade plan failed the turnover bound")
+    return result, {"reserve_plan_turnover": before/2, "minimum_plan_turnover": lower_bound/2}
+
+
+def guarded_turnover(plan, held, ceiling, primary, backup, score, vol, codes):
+    """在同一组内等额缩小一笔买单和一笔卖单。仅保留评分不低、历史波动不高的旧股。
+
+    买单按波动率从低到高处理。为每笔买单选评分达到要求的最低分卖单。假设某个更优
+    配对给当前买单分配了更高分卖单，而将这里选出的卖单留给下一笔。交换两笔后，
+    更高分卖单也满足后者更宽的波动率限制。对分拆金额重复交换即可达到最大抵消金额。
+    证券代码为最后的平局规则，不依赖输入列序。超上限的强制减仓无法参与配对。
+    """
+    fields = (plan, held, ceiling, primary, backup)
+    if (plan.ndim != 1 or not all(x.shape == plan.shape for x in (*fields, score, vol, codes))
+            or not all(np.isfinite(x).all() and (x >= 0).all() for x in fields)
+            or ((primary > 0) & (backup > 0)).any() or (plan > ceiling).any()):
+        raise ValueError("Invalid matched cancellation inputs")
+    anchor = np.minimum(held, ceiling)
+    delta = anchor-plan
+    room = np.abs(delta)
+    result = plan.copy()
+    pairs = 0
+    for weight in (primary, backup):
+        use = weight > 0
+        if (not np.isfinite(score[use]).all() or not np.isfinite(vol[use]).all()
+                or (vol[use] < 0).any() or len(np.unique(codes[use])) != use.sum()):
+            raise ValueError("Missing signal data or duplicate identifiers in a priority group")
+        buy = np.flatnonzero(use & (delta < -1e-12))
+        sell = np.flatnonzero(use & (delta > 1e-12))
+        if not len(buy) or not len(sell):
+            continue
+        buy = buy[np.lexsort((codes[buy], -score[buy], vol[buy]))]
+        sell = sell[np.lexsort((codes[sell], -vol[sell], score[sell]))]
+        for i in buy:
+            allowed = (room[sell] > 1e-13) & (vol[sell] <= vol[i]) & (score[sell] >= score[i])
+            for j in sell[allowed]:
+                qty = min(room[i], room[j])
+                room[i] -= qty
+                room[j] -= qty
+                pairs += 1
+                if room[i] <= 1e-13:
+                    break
+        # 完全撤减后恢复精确的原持仓，避免舍入余数影响下月的留仓资格。
+        changed = use & (room < np.abs(delta))
+        residual = np.where(room[changed] <= 1e-13, 0., room[changed])
+        result[changed] = anchor[changed]-np.sign(delta[changed])*residual
+        change = (result-plan)[use]
+        if (abs(change.sum()) > 1e-10 or change @ score[use] < -1e-10 or change @ vol[use] > 1e-10
+                or (result < np.minimum(held, plan)-1e-12).any()
+                or (result > np.maximum(held, plan)+1e-12).any()
+                or (result > ceiling+1e-12).any()):
+            raise ArithmeticError("Matched orders violated direction, budget or risk constraints")
+    return result, pairs
+
+
 class Adjust:
-    def __init__(self, spec, cfg, forecasts, policy):
-        if policy not in POLICIES:
+    def __init__(self, spec, cfg, forecasts, policy, codes=None):
+        if policy not in (*POLICIES, "low_turnover", "guarded"):
             raise ValueError("Unknown capacity treatment")
         self.spec, self.cfg, self.forecasts, self.policy = spec, cfg, forecasts, policy
+        if policy == "guarded" and codes is None:
+            raise ValueError("Guarded cancellation needs stable security identifiers")
+        self.codes = codes
         self.log = []
 
     def __call__(self, signal, history, units, cash, target, limits, upper):
@@ -104,7 +202,7 @@ class Adjust:
         cap = self.cfg["inverse_volatility_weight_cap"]
         reserve = np.zeros_like(target)
         primary = target > 0
-        if self.policy == "reserve":
+        if self.policy in ("reserve", "low_turnover", "guarded"):
             model = self.spec["model"]
             score = (self.forecasts[signal.index].scores[model] if model else
                      np.nan_to_num(signal.z, nan=0) @ self.spec["weights"])
@@ -115,11 +213,26 @@ class Adjust:
             sd = signal.volatility[extra]
             reserve[extra] = np.divide(1., sd, out=np.zeros_like(sd), where=np.isfinite(sd) & (sd > 0))
         planned, floor, ceiling = project(target, held, capacity, cap, reserve)
+        extra_fields = {}
+        if self.policy in ("low_turnover", "guarded"):
+            original = planned
+            planned, extra_fields = minimum_turnover(original, held, floor, ceiling, target, reserve)
+            extra_fields["matched_pairs"] = 0
+            if self.policy == "guarded":
+                planned, extra_fields["matched_pairs"] = guarded_turnover(
+                    original, held, ceiling, target, reserve, score, signal.volatility, self.codes)
+            actual = np.abs(planned-held).sum()/2
+            affected = primary | (reserve > 0)
+            delta = (planned-original)[affected]
+            extra_fields.update(plan_turnover=actual,
+                                saved_plan_turnover=extra_fields["reserve_plan_turnover"]-actual,
+                                score_change=delta @ score[affected],
+                                weighted_vol_change=delta @ signal.volatility[affected])
         basic = np.clip(target, floor, ceiling)
         projected = basic if self.policy == "original" else planned
         original_room = np.where(primary, ceiling, floor).sum()
         extra = reserve > 0
-        self.log.append({"signal_date": signal.date, "desired": target.sum(), "held": held.sum(),
+        self.log.append({**extra_fields, "signal_date": signal.date, "desired": target.sum(), "held": held.sum(),
                          "floor_weight": floor.sum(), "primary_ceiling": original_room,
                          "reserve_ceiling": (ceiling[extra]-floor[extra]).sum(),
                          "original_projected": basic.sum(), "projected": projected.sum(),
@@ -136,7 +249,7 @@ class Adjust:
 
 
 def run_window(panel, signals, forecasts, prices, spec, cfg, policy, state=None, trace=None):
-    rule = Adjust(spec, cfg, forecasts, policy)
+    rule = Adjust(spec, cfg, forecasts, policy, panel.codes)
     d, t, end = replay(panel, signals, forecasts, spec, cfg, prices, "next_open", state,
                        target_rule=rule, opening_positions=trace)
     audit = pd.DataFrame(rule.log)
@@ -262,7 +375,7 @@ def check_bounds(t, policy, cfg):
                    "reserve_ceiling", "unavoidable_excess", "excess_above_cap"]] < -1e-9).any().any()):
         raise ValueError("Invalid liquidity-aware order")
     np.testing.assert_allclose(t.excess_above_cap, t.unavoidable_excess, rtol=0, atol=1e-9)
-    if policy != "reserve":
+    if policy not in ("reserve", "low_turnover", "guarded"):
         np.testing.assert_allclose(t[["reserve_added", "reserve_ceiling", "reserve_names"]], 0., atol=1e-10)
     expected = np.clip(t.desired, t.floor_weight, t.primary_ceiling+t.reserve_ceiling)
     if policy == "original":
