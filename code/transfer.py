@@ -2,6 +2,7 @@
 
 默认只读取压缩后的日涨跌幅、撮合标志、月末估值和过去 20 日平均成交额。已在沪市
 比较过的模型保持原权重、交易和风险规则。两地共用市场周期，不能视为独立时间样本。
+同一证券更换代码时衔接上市记录，按每个交易日实际生效的代码取数。
 用本地行情库与财务库重建所需输入
     python code/transfer.py pack bars.sqlite financial.sqlite data/market.npz data/transfer.npz
 """
@@ -17,7 +18,7 @@ import pandas as pd
 
 import research as r
 from continuation import known_capital, readonly
-from market_data import Bundle, describe, month_ends
+from market_data import Bundle, PERMANENT, dated_rows, describe, listed_as, month_ends, source_codes
 from replication import portfolio_models, predict, simulate, summarize
 
 LOCK = "4a205eb6c1c189c17faf3c398fc656cf3652995a"
@@ -48,6 +49,7 @@ def extract_arrays(bars, financial, dates, symbols=None):
             symbols = [row[0] for row in db.execute(
                 "SELECT DISTINCT code FROM daily_bars WHERE code>='sz.000000' AND code<'sz.004000' "
                 "AND adjustflag='3' AND date BETWEEN ? AND ? ORDER BY code", (lower, upper))]
+        symbols = sorted({PERMANENT.get(code, code) for code in symbols})
         n, m = len(dates), len(symbols)
         if not m:
             raise ValueError("Empty stock panel")
@@ -61,7 +63,7 @@ def extract_arrays(bars, financial, dates, symbols=None):
         query = ("SELECT date,pctChg,amount,volume,tradestatus,isST,open,preclose,close,pbMRQ,peTTM "
                  "FROM daily_bars WHERE code=? AND adjustflag='3' AND date BETWEEN ? AND ? ORDER BY date")
         for j, code in enumerate(symbols):
-            rows = db.execute(query, (code, lower, upper)).fetchall()
+            rows = dated_rows(db, query, code, lower, upper)
             if not rows:
                 raise ValueError(f"No observations for {code}")
             idx = np.fromiter((calendar[row[0]] for row in rows), int)
@@ -87,11 +89,14 @@ def extract_arrays(bars, financial, dates, symbols=None):
             amounts = np.full(n, np.nan)
             amounts[idx] = np.where(valid & (amt > 0), amt/1000, np.nan)
             adv[j] = pd.Series(amounts).rolling(20, min_periods=20).mean().to_numpy()[signal]
-            capital = [(q, a, json.loads(v).get("total_capital") or 0.)
-                       for q, a, v in fin.execute(
-                           "SELECT report_date, announce_date, data_json FROM qmt_financial_data "
-                           "WHERE code=? AND table_name='Capital' AND report_date<=? AND announce_date<?",
-                           (code, upper, upper)) if q and a]
+            capital = {}
+            for source in source_codes(code):
+                records = fin.execute(
+                    "SELECT report_date, announce_date, data_json FROM qmt_financial_data "
+                    "WHERE code=? AND table_name='Capital' AND report_date<=? AND announce_date<?",
+                    (source, upper, upper))
+                capital[source] = [(q, a, json.loads(v).get("total_capital") or 0.)
+                                   for q, a, v in records if q and a]
             for k, t in enumerate(signal):
                 i = t - first[j]
                 if 0 <= i+1 < len(rows) and valid[i+1] and op[i+1] > 0 and prev[i+1] > 0:
@@ -100,7 +105,8 @@ def extract_arrays(bars, financial, dates, symbols=None):
                     continue
                 pb[j, k] = book[i] if book[i] > 0 else np.nan
                 pe[j, k] = earnings[i] if earnings[i] > 0 else np.nan
-                cap = known_capital(capital, rows[i][0])
+                day = rows[i][0]
+                cap = known_capital(capital[listed_as(code, day)], day)
                 if cap:
                     mv[j, k] = cap[2]*close[i]/10000
                     known[j, k] = max(np.datetime64(cap[0]), np.datetime64(cap[1])+np.timedelta64(1, "D"))
@@ -127,6 +133,8 @@ def from_arrays(x, calendar, index, path):
             or len(np.unique(codes)) != m or not all(code.endswith(".SZ") and code.startswith(PREFIXES)
                                                      for code in codes)):
         raise ValueError("Unexpected transfer calendar or universe")
+    if any("sz."+code[:6] in PERMANENT for code in codes):
+        raise ValueError("Historical ticker aliases must be consolidated before loading")
     first, last = x["first"], x["last"]
     if (first.shape != (m,) or last.shape != (m,) or (first < 0).any() or (last >= n).any()
             or (first > last).any() or x["returns_e8"].shape != (m, n)
@@ -201,6 +209,8 @@ def study(root: Path, path: Path, market: Path):
     r.write_json(root / "transfer.json", {
         "rules_version": LOCK, "source": describe(path), "securities": len(b.codes),
         "early_ends": int(np.isfinite(b.out).sum()), "scenarios": len(result),
+        "symbol_history": "One security per code lineage. Use the active symbol at the observation date. "
+                          "000022 became 001872 on 2018-12-26 and 000043 became 001914 on 2019-12-16.",
         "signals": len(all_signals), "minimum_universe": min(s.eligible.sum() for s in all_signals),
         "maximum_universe": max(s.eligible.sum() for s in all_signals),
         "sample": "Shenzhen codes 000/001/002/003, 2015-2025. Same market cycles as Shanghai. "

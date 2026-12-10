@@ -22,7 +22,7 @@ import research as r
 from adaptive import Forecast, peer_score
 from continuation import extend_bundle, read_extension, readonly
 from followup import extend
-from market_data import describe, load_bundle
+from market_data import dated_rows, describe, load_bundle
 from replication import summarize
 from robustness import CANDIDATE, CONTROL
 from settlement import replay, second_prices
@@ -76,7 +76,7 @@ def pack(bars, data, destination):
                 k = signals[i].index
                 symbol = market+"."+b.codes[j][:6]
                 period = days[k-19:k+1]
-                rows = db.execute(sql, (symbol, period[0], period[-1])).fetchall()
+                rows = dated_rows(db, sql, symbol, period[0], period[-1])
                 if [row[0] for row in rows] == period.tolist():
                     extra[i, j] = exit_mean([row[1:] for row in rows])
             result[market+"_dates"] = dates

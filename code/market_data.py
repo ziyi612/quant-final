@@ -20,6 +20,38 @@ DAILY = ("close", "adj_factor", "amount", "is_st", "vol")
 MONTHLY = ("pb", "total_mv", "pe_ttm")
 
 
+# 永久标识只用于对齐。交易和股本查询使用当日实际生效的代码，不把回填的历史当作第二只证券。
+# https://static.cninfo.com.cn/finalpage/2018-12-24/1205685040.PDF#page=35
+# https://static.cninfo.com.cn/finalpage/2019-12-16/1207164397.PDF#page=1
+# https://static.sse.com.cn/cs/zhs/scfw/gg/ssgs/2011-03-09/601607_2010_n.pdf#page=197
+CODE_CHANGES = {
+    "sz.001872": ("sz.000022", "2018-12-26"),
+    "sz.001914": ("sz.000043", "2019-12-16"),
+    "sh.601607": ("sh.600849", "2010-03-05"),
+}
+PERMANENT = {old: new for new, (old, day) in CODE_CHANGES.items()}
+
+
+def listed_as(symbol, day):
+    """旧代码用到生效日前一日。日期采用数据库中的 YYYY-MM-DD 格式。"""
+    if symbol not in CODE_CHANGES:
+        return symbol
+    old, effective = CODE_CHANGES[symbol]
+    return old if day < effective else symbol
+
+
+def source_codes(symbol):
+    return (CODE_CHANGES[symbol][0], symbol) if symbol in CODE_CHANGES else (symbol,)
+
+
+def dated_rows(db, query, symbol, *params):
+    """首列为日期。限用当时的证券代码，决不以另一代码的重复行情填补缺口。"""
+    if symbol not in CODE_CHANGES:
+        return db.execute(query, (symbol, *params)).fetchall()
+    return [row for source in source_codes(symbol) for row in db.execute(query, (source, *params))
+            if source == listed_as(symbol, row[0])]
+
+
 @dataclass
 class Bundle:
     frames: dict[str, pd.DataFrame]

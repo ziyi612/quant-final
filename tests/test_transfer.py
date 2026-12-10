@@ -56,13 +56,55 @@ class TransferTests(unittest.TestCase):
     def test_stock_pools_are_disjoint_and_prior_exits_retained(self):
         with np.load(ROOT/"data"/"market.npz", allow_pickle=False) as data:
             self.assertFalse(set(self.b.codes).intersection(data["codes"]))
-        self.assertEqual(len(self.b.codes), 1592)
-        self.assertEqual(np.isfinite(self.b.out).sum(), 102)
+        self.assertEqual(len(self.b.codes), 1590)
+        self.assertEqual(np.isfinite(self.b.out).sum(), 100)
         self.assertEqual(len(self.signals), 119)
         for s in self.signals:
             self.assertFalse((self.b.out[s.eligible] <= s.date.to_datetime64()).any())
             self.assertTrue((s.adv[s.eligible] >= 20000).all())
             self.assertIn(self.b.dates[s.execute_index], self.opening)
+
+    def test_changed_tickers_have_one_continuous_position(self):
+        from market_data import CODE_CHANGES, listed_as
+        for code, (former, first) in CODE_CHANGES.items():
+            if not code.startswith("sz."):
+                continue
+            label = code[3:]+".SZ"
+            self.assertEqual((self.b.codes == label).sum(), 1)
+            self.assertNotIn(former[3:]+".SZ", self.b.codes)
+            j = pd.Index(self.b.codes).get_loc(label)
+            i = self.b.dates.get_loc(first)
+            self.assertEqual(listed_as(code, first), code)
+            self.assertEqual(listed_as(code, str(self.b.dates[i-1].date())), former)
+            self.assertTrue(np.isnat(self.b.out[j]))
+            self.assertTrue((self.b.marks[i-1:i+1, j] > 0).all())
+        # 两个生效日均应按新代码的当日涨跌幅连续计价，不能将旧证券份额清零。
+        for first, label, pct in (("2018-12-26", "001872.SZ", .486038),
+                                  ("2019-12-16", "001914.SZ", -4.8889)):
+            i, j = self.b.dates.get_loc(first), pd.Index(self.b.codes).get_loc(label)
+            self.assertAlmostEqual(self.b.marks[i, j]/self.b.marks[i-1, j]-1, pct/100, places=11)
+
+    def test_duplicate_vendor_quotes_are_not_extra_securities(self):
+        import sqlite3
+        from contextlib import closing
+        from market_data import dated_rows
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE quotes (code TEXT, d TEXT, amount REAL)")
+            db.executemany("INSERT INTO quotes VALUES (?, ?, ?)", [
+                ("sz.000043", "2019-12-13", 4.), ("sz.001914", "2019-12-13", 99.),
+                ("sz.000043", "2019-12-16", 9.), ("sz.001914", "2019-12-16", 8.),
+                ("sz.000043", "2019-12-17", 500.)])
+            rows = dated_rows(db, "SELECT d, amount FROM quotes WHERE code=? ORDER BY d", "sz.001914")
+        self.assertEqual(rows, [("2019-12-13", 4.), ("2019-12-16", 8.)])
+
+    def test_reject_unconsolidated_panel(self):
+        from transfer import from_arrays
+        path = ROOT/"data"/"transfer.npz"
+        with np.load(path, allow_pickle=False) as data:
+            panel = dict(data)
+        panel["codes"][0] = "000043.SZ"
+        with self.assertRaisesRegex(ValueError, "aliases"):
+            from_arrays(panel, panel["dates"], self.b.benchmark.to_numpy(), path)
 
     def test_calendar_and_return_units_match_snapshot(self):
         signals, execution = period_indices(self.b.dates)

@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 
 from continuation import readonly
-from market_data import describe
+from market_data import dated_rows, describe
 from robustness import CANDIDATE, CONTROL
 
 STYLES = (CONTROL, "iv_breadth", "peer", CANDIDATE)
@@ -28,7 +28,7 @@ def get_openings(db, exchange, codes, second):
     status = np.zeros(relative.shape, dtype=np.uint8)
     for j, code in enumerate(codes):
         symbol = exchange+"."+code[:6]
-        for d, op, prior, traded, volume, st in db.execute(query, (symbol, *days)):
+        for d, op, prior, traded, volume, st in dated_rows(db, query, symbol, *days):
             if traded == 1 and (volume or 0) > 0 and (op or 0) > 0 and (prior or 0) > 0:
                 relative[days[d], j] = op/prior
                 if exchange == "sz":
