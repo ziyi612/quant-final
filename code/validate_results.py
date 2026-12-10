@@ -167,8 +167,10 @@ def main():
     if summary.get("exit_input"):
         from liquidation import audit as audit_exits
         exits = audit_exits(root, summary["exit_input"], params)
-    history = budget_check = None
+    history = budget_check = quote_check = None
     if summary.get("history_input"):
+        from market_data import quote_audit
+        quote_check = quote_audit(root, args.data_dir, params)
         from history import audit as audit_history
         history = audit_history(root, summary["history_input"], params, args.data_dir / "history.npz")
         from risk import audit as audit_budget
@@ -256,7 +258,7 @@ def main():
     pd.DataFrame(risk).to_csv(root / "risk_episodes_and_beta.csv", index=False, encoding="utf-8-sig", float_format="%.12g")
     result = {"all_checks_passed": True, "execution": execution, "rotation": rotation,
               "transfer": transfer, "settlement": settlement, "followup": followup, "overview": overview, "impact": impact,
-              "risk_budget": budget_check, "history": history, "exits": exits, "attribution": attribution, "independent_check_count": len(checks), "checks": checks,
+              "suspensions": quote_check, "risk_budget": budget_check, "history": history, "exits": exits, "attribution": attribution, "independent_check_count": len(checks), "checks": checks,
               "paired_comparisons": stats, "risk_episodes": risk,
               "limits": ["Reconciles exported results; does not certify historical data vintages or actual exchange fills.",
                          "HAC intervals describe this fixed historical comparison; model family and signal choices were not preregistered before the historical data existed."]}

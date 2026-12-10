@@ -142,6 +142,19 @@ def read_csv_inputs(root: Path, benchmark: Path | None = None,
     return fields, manifest + [describe(meta_path), describe(benchmark)]
 
 
+def adjusted_prices(frames, *, legacy=False):
+    """无成交时沿用最近成交日的复权价格。复牌才将新价格和新复权因子一起计价。
+
+    停牌时行情可能重复前收盘价，而送转等事件已更新复权因子。两者直接相乘
+    可能先制造虚增再在复牌日冲销。没有任何成交记录前保留缺失，不向前回填。
+    """
+    close, factor = frames["close"], frames["adj_factor"]
+    valid = close.gt(0) & factor.gt(0)
+    if not legacy:
+        valid &= frames["vol"].gt(0)
+    return (close*factor).where(valid).ffill()
+
+
 def load_bundle(cfg: dict) -> Bundle:
     root = Path(cfg["data_dir"])
     path = root / "market.npz"
@@ -176,8 +189,7 @@ def load_bundle(cfg: dict) -> Bundle:
         if name == "is_st":
             f = f.mask(f < 0)
         frames[name] = f.reindex(dates) if name in MONTHLY else f.iloc[selection]
-    close, factor = frames["close"], frames["adj_factor"]
-    adjusted = (close * factor).where(close.gt(0) & factor.gt(0)).ffill()
+    adjusted = adjusted_prices(frames, legacy=cfg.get("legacy_limits", False))
     marks = adjusted.fillna(0.0).to_numpy()
     if benchmark is not None and path.is_file():
         values = read_benchmark(benchmark, dates)
@@ -189,6 +201,61 @@ def load_bundle(cfg: dict) -> Bundle:
     bm = pd.Series(values, index=dates, name="benchmark_close")
     return Bundle(frames, dates, codes, adjusted, marks, arrays["ipo"], arrays["out"],
                   dict(zip(codes, arrays["names"])), bm, manifest)
+
+
+def quote_audit(root: Path, data_dir: Path, params: dict):
+    """按成交日独立检查连续估值，用重合部分对比两套日收益。仅作事后检查。"""
+    b = load_bundle(dict(params, data_dir=data_dir))
+    quotes = b.frames["close"].to_numpy()
+    factor = b.frames["adj_factor"].to_numpy()
+    active = (b.frames["vol"].to_numpy() > 0) & (quotes > 0) & (factor > 0)
+    product = quotes*factor
+    # 有成交即按对应的复权价格计价。没有成交则复制上期值，首日未知记为无持仓价值。
+    np.testing.assert_allclose(b.marks[active], product[active], rtol=0, atol=1e-12)
+    np.testing.assert_array_equal(b.marks[0, ~active[0]], 0.)
+    np.testing.assert_array_equal(b.marks[1:][~active[1:]], b.marks[:-1][~active[1:]])
+    old = adjusted_prices(b.frames, legacy=True).to_numpy()
+    change = (~active[1:] & np.isfinite(old[1:]) & (old[:-1] > 0) & (old[1:] != old[:-1]))
+    days, cols = np.nonzero(change)
+    events = []
+    for prev, j in zip(days, cols):
+        i = prev+1
+        future = np.flatnonzero(active[i:, j])
+        resume = i+future[0] if len(future) else None
+        reference = b.marks[prev, j]
+        events.append({"date": b.dates[i], "code": b.codes[j], "close": quotes[i, j],
+                       "previous_factor": factor[prev, j], "new_factor": factor[i, j],
+                       "legacy_return": old[i, j]/old[prev, j]-1,
+                       "traded_return": b.marks[i, j]/reference-1 if reference else np.nan,
+                       "resume_date": b.dates[resume] if resume is not None else pd.NaT,
+                       "resume_return": b.marks[resume, j]/reference-1 if resume is not None and reference else np.nan})
+    pd.DataFrame(events).to_csv(root/"suspension_marks.csv", index=False, float_format="%.12g")
+    with np.load(data_dir/"history.npz", allow_pickle=False) as archive:
+        days, a, c = np.intersect1d(archive["dates"], b.dates.to_numpy("datetime64[D]"), return_indices=True)
+        names, x, y = np.intersect1d(archive["sh_codes"], b.codes, return_indices=True)
+        if not len(names) or len(days) < 2 or (np.diff(a) != 1).any() or (np.diff(c) != 1).any():
+            raise ValueError("Nonconsecutive quote comparison")
+        old_window = old[np.ix_(c, y)]
+        new_window = b.marks[np.ix_(c, y)]
+        raw = archive["sh_returns_e8"][np.ix_(x, a[1:])].T/1e8
+        same = ((a[1:, None] > archive["sh_first"][x]) & (a[1:, None] <= archive["sh_last"][x])
+                & (new_window[:-1] > 0) & (old_window[:-1] > 0))
+    before = old_window[1:][same]/old_window[:-1][same]-1
+    after = new_window[1:][same]/new_window[:-1][same]-1
+    if not len(before) or not np.isfinite([before, after]).all():
+        raise ValueError("Missing overlapping prices")
+    # 采用共同可比记录。两库对股份变动的处理不同，不拿已知的价差倒推交易规则。
+    # 例如 600610 停牌期间每十股追送一股，复牌价格收益和持有人总收益存在差别。
+    # https://static.cninfo.com.cn/finalpage/2015-11-10/1201760407.PDF#page=30
+    errors = np.column_stack([abs(v-raw[same]) for v in (before, after)])
+    report = {"passed": True, "untraded_changes": len(events), "matched_observations": len(before),
+              "legacy_over_100bp": int((errors[:, 0] > .01).sum()),
+              "current_over_100bp": int((errors[:, 1] > .01).sum())}
+    i, j = np.where(same)
+    review = pd.DataFrame({"date": days[i+1], "code": names[j], "archive": raw[same],
+                           "legacy": before, "traded": after})
+    review.loc[errors.max(axis=1) > .01].to_csv(root/"quote_discrepancies.csv", index=False, float_format="%.12g")
+    return report
 
 
 if __name__ == "__main__":

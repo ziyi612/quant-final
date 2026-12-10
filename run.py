@@ -9,9 +9,13 @@
 
 python run.py --core-only         只复算沪深核心对照，输出 results_core/study_overview.csv
 python run.py --with-figures      同时生成原课程图表
-python run.py --legacy-limits     复核原报告中按未复权昨收判断涨跌停的对照
+python run.py --legacy-limits     复核原报告的停牌估值和未复权昨收涨跌停口径
 python -m unittest discover -s tests  检查关键边界和时序
 
+沪市课程行情只在有成交时更新复权标记，停牌沿用最近一次成交估值。复牌后一次反映期间
+权益调整和价格变化。suspension_marks.csv 记录旧算法出现非交易日价格变动的日期和复牌信息。
+quote_discrepancies.csv 列出与历史库共同可比记录中，任一算法日收益差异超过 1 个百分点的观测。
+两库对送股等事件处理可能不同。复牌日期及跨库比较只用于事后核对，不能用于调仓。
 默认先看 study_overview.csv，比较同样执行规则下的两地净收益。measure 指明是年度复合收益
 还是短期累计收益。candidate_net 扣交易费，产品费另列，csi300_price 为不含红利的价格指数。
 performance_metrics.csv 是沪市原始收盘定金额对照。research_iv_capacity 是相同成交约束

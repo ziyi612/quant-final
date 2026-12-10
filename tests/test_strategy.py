@@ -101,6 +101,48 @@ class HistoryTests(unittest.TestCase):
             self.assertNotEqual(s.date.month, self.data.dates[s.execute_index].month)
             self.assertGreater(s.eligible.sum(), 100)
 
+    def test_untraded_split_preserves_value_and_no_backfill_before_first_trade(self):
+        from market_data import adjusted_prices
+        daily = {key: pd.DataFrame(x) for key, x in {
+            "close": [[10., 8.], [10., 8.], [10., 8.], [5.25, 4.]],
+            "adj_factor": [[1., 1.], [2., 1.], [2., 2.], [2., 2.]],
+            "vol": [[1, 0], [0, 0], [0, 0], [1, 1]]}.items()}
+        current = adjusted_prices(daily)
+        np.testing.assert_array_equal(current.iloc[:, 0], [10., 10., 10., 10.5])
+        self.assertTrue(current.iloc[:3, 1].isna().all())
+        self.assertAlmostEqual(current.iloc[3, 1], 8.)
+        np.testing.assert_array_equal(adjusted_prices(daily, legacy=True).iloc[:, 0], [10., 20., 20., 10.5])
+        changed = {k: frame.iloc[:3] for k, frame in daily.items()}
+        pd.testing.assert_frame_equal(adjusted_prices(changed), current.iloc[:3])
+
+    def test_resume_uses_the_last_trade_instead_of_a_false_limit_down(self):
+        from market_data import adjusted_prices
+        b = self.data
+        day, col = b.dates.get_loc("2015-09-17"), np.flatnonzero(b.codes == "600446.SH")[0]
+        resume = b.dates.get_loc("2015-10-28")
+        self.assertFalse(b.frames["vol"].iloc[day:resume, col].any())
+        np.testing.assert_array_equal(b.marks[day:resume, col], b.marks[day-1, col])
+        old = adjusted_prices({k: v.iloc[:, [col]] for k, v in b.frames.items()}, legacy=True)
+        self.assertGreater(old.iloc[day, 0]/old.iloc[day-1, 0]-1, 2.)
+        self.assertAlmostEqual(b.marks[resume, col]/b.marks[resume-1, col],
+                               37.19*16.248/(101.55*5.41), places=10)
+        buy, sell = engine.trade_masks(b, resume, self.cfg)
+        self.assertFalse(buy[col])
+        self.assertTrue(sell[col])
+
+    def test_momentum_window_starting_in_a_halt_finds_the_last_print(self):
+        b, cfg = self.data, self.cfg
+        examples = 0
+        for signal in self.signals:
+            start = signal.index-cfg["history_window"]
+            stale = signal.eligible & (b.frames["vol"].iloc[start].to_numpy() == 0)
+            if stale.any():
+                independent = engine.independent_causal_signal(b, signal.index, cfg)
+                np.testing.assert_array_equal(signal.eligible, independent.eligible)
+                np.testing.assert_allclose(signal.raw[stale, 2], independent.raw[stale, 2], atol=1e-10)
+                examples += int(stale.sum())
+        self.assertGreater(examples, 0)
+
     def test_adjustment_is_not_a_limit_down(self):
         b = self.data
         fields = {name: pd.DataFrame(v) for name, v in {
@@ -119,7 +161,8 @@ class HistoryTests(unittest.TestCase):
             f = frames[key].copy()
             f.iloc[cutoff + 1:] = f.iloc[cutoff + 1:] * 1.7 + 10
             frames[key] = f
-        adj = (frames["close"] * frames["adj_factor"]).ffill()
+        from market_data import adjusted_prices
+        adj = adjusted_prices(frames)
         changed = replace(b, frames=frames, adjusted=adj, marks=adj.fillna(0.).to_numpy())
         altered = engine.build_signals(changed, self.cfg)
         self.assertFalse(np.allclose(b.marks[-1], changed.marks[-1]))

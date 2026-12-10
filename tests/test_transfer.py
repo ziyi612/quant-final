@@ -106,6 +106,12 @@ class TransferTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "aliases"):
             from_arrays(panel, panel["dates"], self.b.benchmark.to_numpy(), path)
 
+    def test_active_session_during_delisting_period_is_marked(self):
+        j = pd.Index(self.b.codes).get_loc("002087.SZ")
+        i = self.b.dates.get_loc("2024-06-13")
+        self.assertAlmostEqual(self.b.marks[i, j]/self.b.marks[i-1, j]-1, -.058824, places=11)
+        self.assertFalse(any(s.eligible[j] for s in self.signals if s.date >= pd.Timestamp("2024-05-31")))
+
     def test_calendar_and_return_units_match_snapshot(self):
         signals, execution = period_indices(self.b.dates)
         with np.load(ROOT/"data"/"transfer.npz", allow_pickle=False) as data:

@@ -182,7 +182,20 @@ def independent_causal_signal(bundle: Bundle, i: int, cfg: dict) -> Signal:
     lo = i - max(cfg["history_window"], cfg["volatility_window"])
     price = f["close"].iloc[lo:i+1].to_numpy()
     adj = f["adj_factor"].iloc[lo:i+1].to_numpy()
-    ap = pd.DataFrame(np.where((price > 0) & (adj > 0), price * adj, np.nan)).ffill().to_numpy()
+    valid = (price > 0) & (adj > 0)
+    if not cfg.get("legacy_limits"):
+        valid &= f["vol"].iloc[lo:i+1].to_numpy() > 0
+    marks = np.where(valid, price*adj, np.nan)
+    # 窗口首日可能正值停牌。只回看这一列最近一次成交，不读取现成的复权价格序列。
+    need = np.flatnonzero(~valid[0] & (bundle.ipo <= bundle.dates[lo].to_datetime64())
+                          & ~(bundle.out <= bundle.dates[lo].to_datetime64()))
+    if lo > 0 and len(need) and not cfg.get("legacy_limits"):
+        raw, factors, traded = (f[key].iloc[:lo, need].to_numpy() for key in ("close", "adj_factor", "vol"))
+        known = (raw > 0) & (factors > 0) & (traded > 0)
+        cols = np.flatnonzero(known.any(axis=0))
+        idx = lo-1-np.argmax(known[::-1, cols], axis=0)
+        marks[0, need[cols]] = raw[idx, cols]*factors[idx, cols]
+    ap = pd.DataFrame(marks).ffill().to_numpy()
     pb, mv = (f[k].iloc[i].to_numpy() for k in ("pb", "total_mv"))
     daily = np.divide(ap[1:], ap[:-1], out=np.full_like(ap[1:], np.nan), where=ap[:-1] > 0) - 1
     lastret = daily[-cfg["volatility_window"]:]

@@ -75,6 +75,16 @@ def extract_arrays(bars, financial, dates, symbols=None, *, market="sz", start=S
                 raise ValueError(f"Gap in listing history of {code}")
             raw = np.asarray([row[1:] for row in rows], dtype=float)
             ret, amt, volume, traded, st, op, prev, close, book, earnings = raw.T
+            # 仅纠正经公告和当日成交记录核实的错误停牌标志，涨跌和金额仍取原始日线。
+            # https://static.cninfo.com.cn/finalpage/2024-06-13/1220338221.PDF
+            # https://www.stcn.com/article/detail/1229927.html
+            if code == "sz.002087":
+                for i, row in enumerate(rows):
+                    if row[0] == "2024-06-13" and traded[i] == 0:
+                        if not (volume[i] > 0 and amt[i] > 0 and prev[i] > 0 and close[i] > 0
+                                and abs((close[i]/prev[i]-1)*100-ret[i]) <= .0001):
+                            raise ValueError("Conflicting quote for 002087 on 2024-06-13")
+                        traded[i] = 1
             if (not np.isin(traded, (0, 1)).all() or not np.isin(st, (0, 1)).all()
                     or not np.isfinite(ret[traded == 1]).all()):
                 raise ValueError(f"Missing return or trading status for {code}")
