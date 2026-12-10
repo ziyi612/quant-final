@@ -128,6 +128,55 @@ def peer_score(bundle, signal, groups=5):
     return score
 
 
+def local_percentile(values: np.ndarray, size: np.ndarray, groups: int = 5) -> np.ndarray:
+    """每只股票和按规模相邻的约 1/5 股票比较，中秩处理并列，缺失赋中性。
+
+    同一市值的股票共享窗口中心。两端窗口平移，保证局部比较的样本数不缩小。
+    """
+    if groups <= 0 or len(values) != len(size) or not np.isfinite(size).all():
+        raise ValueError("Invalid size neighbourhood")
+    n = len(values)
+    if not n:
+        return np.empty(0)
+    width = (n + groups - 1) // groups
+    order = np.argsort(size, kind="stable")
+    v = values[order]
+    start = np.clip(np.floor(rankdata(size[order]) - (width+1)/2).astype(int), 0, n-width)
+    peers = np.lib.stride_tricks.sliding_window_view(v, width)[start]
+    count = np.isfinite(peers).sum(axis=1)
+    # 比例从 0 到 1，缺失观测不占分母。每行包含自身。
+    less = np.count_nonzero(peers < v[:, None], axis=1)
+    ties = np.count_nonzero(peers == v[:, None], axis=1)
+    rank = np.divide(less + 0.5 * ties, count, out=np.zeros(n), where=count > 0)
+    rank[~np.isfinite(v)] = np.nan
+    result = np.empty(n)
+    result[order] = centered_rank(rank)
+    return result
+
+
+def sliding_scores(bundle, signal) -> dict[str, np.ndarray]:
+    """连续市值邻域，并比较去掉任意一个风格后选股依据是否依然充分。
+
+    所有权重和邻域宽度在比较前固定，无收益拟合。去一项后的四个均分中，
+    最低分等于删去最大贡献项后的均分。与原四项均分各取一半。
+    """
+    ids = np.flatnonzero(signal.eligible)
+    i = signal.index
+    mv = bundle.frames["total_mv"].iloc[i].to_numpy()[ids]
+    pe = bundle.frames["pe_ttm"].iloc[i].to_numpy()[ids]
+    ep = np.divide(1., pe, out=np.full_like(pe, np.nan), where=pe > 0)
+    columns = (signal.raw[ids, 0], ep, signal.raw[ids, 3], -signal.adv[ids]/mv, signal.raw[ids, 2])
+    bp, ep, stable, quiet, trend = [(centered_rank(x) + local_percentile(x, mv)) / 2 for x in columns]
+    blocks = np.column_stack((centered_rank(-mv), (bp+ep)/2, (stable+quiet)/2, trend))
+    plain = blocks.mean(axis=1)
+    floor = (blocks.sum(axis=1) - blocks.max(axis=1)) / 3
+    scores = {}
+    for name, value in (("sliding", plain), ("deletion", (plain+floor)/2)):
+        scores[name] = np.zeros(len(signal.eligible))
+        scores[name][ids] = value
+    return scores
+
+
 def walk_forward(bundle, signals, cfg, masks, label_fn):
     """先计入已到期的标签，再生成本月打分。最后一个未执行信号也保留。"""
     history = deque(maxlen=max(slow for _, slow in WINDOWS.values()))

@@ -826,7 +826,7 @@ def main() -> None:
                 "source_sha256": {f.name: sha256(f) for f in scripts},
                 "design": {"candidate": CANDIDATE, "execution_matched_control": CONTROL,
                            "iterations": ["matured-label weighting", "residual scoring", "size peers and breadth"],
-                           "scope": "2018-2025 was examined during model design. Earlier history, disjoint pools and the later fixed basket are separate diagnostics."},
+                           "scope": "2018-2025 was examined during model design. Earlier history, disjoint pools, later fixed and rotating baskets are separate diagnostics."},
 
                 "config_sha256": sha256(args.config) if args.config is not None else parameter_hash,
                 "research_script_sha256": sha256(Path(__file__)),
@@ -953,6 +953,13 @@ def main() -> None:
     forward_info = None
     if latest.date == pd.Timestamp(AS_OF) and forward_path.exists():
         forward_info = check_forward(forward_path, candidates, cfg, output)
+    # 固定样本的外推实验只适用于配套的完整课程时间轴和沪深 300 基准。
+    replication_expected = (forward_info is not None and not cfg["legacy_limits"]
+                            and cfg["benchmark_path"] is None
+                            and all(cfg[k] == DEFAULT_CONFIG[k] for k in
+                                    ("backtest_start", "backtest_end", "warmup_start",
+                                     "history_window", "main_holdings", "adv_window",
+                                     "volatility_window", "momentum_short_skip")))
     checks = unit_checks()
     errors = []
     for signal in signals:
@@ -986,7 +993,7 @@ def main() -> None:
     write_json(output / "validation.json", {"checks": checks,
                  "limits": ["Checks test bookkeeping/causal alignment, not economic correctness of source revisions or executable auction fills.",
                             "Attribution residual absorbs model misspecification and different execution/holdings; closure is an accounting identity, not goodness of fit.",
-                            "Monthly backtests end at the stock sample boundary. Any subsequent fixed-basket check is separate."]})
+                            "The main table ends in 2025. Follow-on rotations and the later fixed basket use separate tables."]})
     fee_rows = []
     daily_fee = (cfg["management_fee_annual"]+cfg["custody_fee_annual"]) / cfg["annual_trading_days"]
     main_models = ["baseline", "research", "research_iv", "research_iv_capacity",
@@ -1007,7 +1014,8 @@ def main() -> None:
                 **performance(sub.return_after_assumed_product_fees.to_numpy(),
                               benchmark_returns.reindex(sub.date).to_numpy(), cfg["annual_trading_days"])})
     save_csv(pd.DataFrame(product_metrics), output / "product_fee_metrics.csv")
-    summary = {"parameters_sha256": parameter_hash, "forward_check": forward_info, "title": cfg["project_title"], "elapsed_seconds": time.time()-started,
+    summary = {"replication_expected": replication_expected,
+               "parameters_sha256": parameter_hash, "forward_check": forward_info, "title": cfg["project_title"], "elapsed_seconds": time.time()-started,
                "strategies": len(runs), "trade_date_count": len(runs["research"]["daily"]),
                "signals_count_including_latest_unexecuted": len(signals),
                "minimum_signal_universe": min(int(s.eligible.sum()) for s in signals),

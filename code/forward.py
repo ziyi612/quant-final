@@ -1,11 +1,9 @@
 """独立检查期末候选篮子。只在首日收盘建仓，之后不换股，不把它当作月度策略回测。
 
-可选重建命令只读日线库、课程指数和股票清单。正式回测直接使用 forward.npz。
+和按月换股检验共用 forward.npz。重建入口见 continuation.py。
 """
 from __future__ import annotations
 
-import argparse
-import sqlite3
 from pathlib import Path
 
 import numpy as np
@@ -18,60 +16,21 @@ AS_OF = "2025-12-31"
 END = "2026-06-04"
 
 
-def pack(database: Path, raw: Path, pool: Path, destination: Path) -> None:
-    """仅提取信号日股票池的日涨跌幅、建仓所需标志和指数，排除账户与采集记录。"""
-    factors = pd.read_csv(pool, usecols=["signal_date", "code"])
-    codes = factors.loc[factors.signal_date == AS_OF, "code"].to_numpy(dtype=str)
-    if not len(codes) or len(np.unique(codes)) != len(codes):
-        raise ValueError("Invalid frozen universe")
-    benchmark = pd.read_csv(raw / "csi300_daily.csv", index_col="date").close
-    benchmark = benchmark.loc[(benchmark.index > AS_OF) & (benchmark.index <= END)]
-    if benchmark.index.has_duplicates or not benchmark.index.is_monotonic_increasing:
-        raise ValueError("Invalid benchmark calendar")
-    metadata = pd.read_csv(raw / "sse_stock_basic.csv", index_col="code").outDate
-    returns = np.zeros((len(codes), len(benchmark)), dtype=np.float64)
-    tradable, st = np.zeros(len(codes), bool), np.zeros(len(codes), bool)
-    dates = benchmark.index.to_list()
-    connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
-    try:
-        connection.execute("PRAGMA query_only=ON")
-        for j, code in enumerate(codes):
-            symbol = "sh." + code[:6]
-            rows = connection.execute(
-                "SELECT date, pctChg, tradestatus, isST, volume FROM daily_bars "
-                "WHERE code=? AND adjustflag='3' AND date>? AND date<=? ORDER BY date",
-                (symbol, AS_OF, END)).fetchall()
-            by_date = {row[0]: row[1:] for row in rows}
-            terminal = metadata.loc[symbol]
-            for i, day in enumerate(dates):
-                if pd.notna(terminal) and day >= terminal:
-                    # 与主回测相同，在记录的退市日将剩余价值归零。
-                    returns[j, i] = -1.
-                    break
-                if day not in by_date:
-                    raise ValueError(f"Unexplained missing quote for {symbol} on {day}")
-                change, status, is_st, volume = by_date[day]
-                if status not in (0, 1) or (status == 1 and change is None):
-                    raise ValueError(f"Missing trading status or return for {symbol} on {day}")
-                if status == 1:
-                    returns[j, i] = change / 100
-                if i == 0:
-                    tradable[j] = status == 1 and (volume or 0) > 0
-                    st[j] = is_st == 1
-    finally:
-        connection.close()
-    np.savez_compressed(destination, codes=codes, dates=np.array(dates, dtype="datetime64[D]"),
-                        returns=returns, entry_tradable=tradable, entry_st=st,
-                        index_close=benchmark.to_numpy(float))
-
-
 def check_forward(path: Path, candidates: dict[str, pd.DataFrame], cfg: dict,
                   output: Path) -> dict:
     with np.load(path, allow_pickle=False) as data:
         codes = pd.Index(data["codes"])
         dates = pd.DatetimeIndex(data["dates"])
         daily, close = data["returns"], data["index_close"]
-        traded, st = data["entry_tradable"], data["entry_st"]
+        if "terminal" in data.files:
+            traded, st = data["amount"][0] > 0, data["is_st"][0] == 1
+            terminal = data["terminal"]
+            for j in np.flatnonzero(~np.isnat(terminal)):
+                i = dates.searchsorted(pd.Timestamp(terminal[j]))
+                if i < len(dates):
+                    daily[j, i] = -1.
+        else:
+            traded, st = data["entry_tradable"], data["entry_st"]
     if (dates.empty or dates[0] <= pd.Timestamp(AS_OF) or dates.has_duplicates
             or not dates.is_monotonic_increasing or codes.has_duplicates
             or daily.shape != (len(codes), len(dates)) or not np.isfinite(daily).all()
@@ -116,12 +75,3 @@ def check_forward(path: Path, candidates: dict[str, pd.DataFrame], cfg: dict,
     pd.DataFrame(rows).to_csv(output / "forward_baskets.csv", index=False, float_format="%.12g")
     return {**describe(path), "universe": len(codes), "as_of": AS_OF, "observations": len(dates),
             "method": "Fixed basket from cash at next close, entry costs, no rotation or exit charge."}
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("database", "raw", "pool", "destination"):
-        parser.add_argument(arg, type=Path)
-    a = parser.parse_args()
-    pack(a.database, a.raw, a.pool, a.destination)
-    print(describe(a.destination))

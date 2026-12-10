@@ -7,7 +7,7 @@ import pandas as pd
 from scipy.stats import norm
 from statsmodels.regression.linear_model import OLS
 
-from robustness import CANDIDATE, CONTROL, audit_execution, paired_evidence
+from robustness import CANDIDATE, CONTROL, audit_execution, audit_replication, paired_evidence
 
 
 def allocation_liquidity(root: Path, params: dict) -> None:
@@ -104,6 +104,8 @@ def main():
     params = manifest["parameters"]
     annual = params["annual_trading_days"]
     execution = audit_execution(root, daily, params)
+    rotation = (audit_replication(root, params, summary["forward_check"])
+                if summary.get("replication_expected") else None)
     paired_evidence(daily, annual, root)
     checks = []
     for strategy, d in daily.groupby("strategy", sort=False):
@@ -181,7 +183,7 @@ def main():
                      "trading_observations_peak_to_trough": trough - peak,
                      "qualification": "Market-only descriptive regression, not full factor alpha; CSI300 is a price index."})
     pd.DataFrame(risk).to_csv(root / "risk_episodes_and_beta.csv", index=False, encoding="utf-8-sig", float_format="%.12g")
-    result = {"all_checks_passed": True, "execution": execution, "independent_check_count": len(checks), "checks": checks,
+    result = {"all_checks_passed": True, "execution": execution, "rotation": rotation, "independent_check_count": len(checks), "checks": checks,
               "paired_comparisons": stats, "risk_episodes": risk,
               "limits": ["Reconciles exported results; does not certify historical data vintages or actual exchange fills.",
                          "HAC intervals describe this fixed historical comparison; model family and signal choices were not preregistered before the historical data existed."]}

@@ -196,3 +196,116 @@ def audit_execution(root: Path, daily: pd.DataFrame, params: dict) -> dict:
     return {"timing_rows": len(reb), "learning_rows": len(learning),
             "constrained_fills": len(scoped), "max_participation": float(rates.max()),
             "constrained_rebalances": len(limits)}
+
+
+def audit_replication(root: Path, params: dict, reference: dict) -> dict:
+    """从导出表独立核验延续持仓、调仓日、成本和委托资金覆盖。"""
+    import json
+
+    meta = json.loads((root / "replication.json").read_text(encoding="utf-8"))
+    if meta["input"]["sha256"] != reference["sha256"]:
+        raise ValueError("Fixed and rotating baskets have different data")
+    keys = ["sample", "strategy", "execution", "cost_bps"]
+    summary = pd.read_csv(root / "execution_comparison.csv", parse_dates=["start", "end"])
+    daily = pd.read_csv(root / "execution_daily.csv", parse_dates=["date"])
+    logs = pd.read_csv(root / "execution_rebalances.csv", parse_dates=["signal_date", "date"])
+    fees = params["one_way_cost_bps"]
+    rolls = {k: v for k, v in logs.groupby(keys)}
+    paths = {k: v for k, v in daily.groupby(keys)}
+    expected = set()
+    for name in meta["models"]:
+        expected.add(("earlier", name, "staged", fees))
+        for sample in ("course", "carry", "cash"):
+            for cost in (fees, 50):
+                expected.add((sample, name, "staged", cost))
+            if name in (CANDIDATE, CONTROL, "sliding", "deletion"):
+                for mode in ("close_target", "signal_units"):
+                    expected.add((sample, name, mode, fees))
+    if (summary.duplicated(keys).any() or len(summary) != meta["experiments"]
+            or set(summary.set_index(keys).index) != expected or set(paths) != expected or set(rolls) != expected
+            or daily.duplicated(keys+["date"]).any() or logs.duplicated(keys+["date"]).any()):
+        raise ValueError("Unexpected or missing replication path")
+    if ((logs.max_participation > params["capacity_participation"]+1e-10).any()
+            or (logs.reserved_at_open > logs.available_at_open+1e-10).any()
+            or (logs[["bought", "sold", "available_at_open", "reserved_at_open"]] < -1e-11).any().any()
+            or (daily.cash < -1e-10).any() or (daily.nav <= 0).any()
+            or (daily.cash > daily.nav+1e-10).any()):
+        raise ArithmeticError("Infeasible cash or participation in exported replication")
+    staged = logs.execution.eq("staged")
+    if (logs.loc[staged, "bought"] * (1+logs.loc[staged, "cost_bps"]/10000)
+            > logs.loc[staged, "reserved_at_open"]+1e-10).any():
+        raise ArithmeticError("Insufficient cash reserved at the open")
+    errors = []
+    for k, row in summary.set_index(keys).iterrows():
+        sample, name, mode, cost = k
+        d, t = paths[k], rolls[k]
+        calendar = pd.DatetimeIndex(d.date)
+        first = calendar[~calendar.to_period("M").duplicated()]
+        if (not calendar.is_monotonic_increasing or len(d) != row.observations or len(t) != row.rebalances
+                or calendar[0] != row.start or calendar[-1] != row.end
+                or not first.equals(pd.DatetimeIndex(t.date)) or (t.signal_date >= t.date).any()
+                or not (t.signal_date.dt.to_period("M")+1 == t.date.dt.to_period("M")).all()
+                or not calendar[calendar.get_indexer(first[1:])-1].equals(pd.DatetimeIndex(t.signal_date.iloc[1:]))):
+            raise ValueError("Invalid rotation calendar")
+        if sample in ("cash", "carry"):
+            if (len(first) != 6 or len(calendar) != reference["observations"]
+                    or t.signal_date.iloc[0] != pd.Timestamp(meta["first_signal"])
+                    or calendar[-1] != pd.Timestamp(meta["last_mark"])
+                    or pd.notna(row.annualized_return)):
+                raise ValueError("Incorrect horizon or reporting of partial year")
+        nav = d.nav.to_numpy()
+        initial = paths[("course", name, mode, cost)].nav.iloc[-1] if sample == "carry" else 1.
+        prior = np.r_[initial, nav[:-1]]
+        np.testing.assert_allclose(d.prior, prior, atol=1e-10, rtol=0)
+        np.testing.assert_allclose(d.return_net, nav/prior-1, atol=1e-10, rtol=0)
+        paid = (t.bought + t.sold) * cost/10000
+        expected_cost = pd.Series(paid.to_numpy(), index=t.date).reindex(calendar, fill_value=0.)
+        np.testing.assert_allclose(d.trading_cost, expected_cost, atol=1e-10, rtol=0)
+        delta_cash = (t.sold-t.bought-paid).to_numpy()
+        cash0 = paths[("course", name, mode, cost)].cash.iloc[-1] if sample == "carry" else 1.
+        cash = cash0 + pd.Series(delta_cash, index=t.date).reindex(calendar, fill_value=0.).cumsum()
+        np.testing.assert_allclose(d.cash, cash, atol=1e-9, rtol=0)
+        error = float(abs(d.close_before_trades+d.open_sale_adjustment-d.trading_cost-d.nav).max())
+        if not error < 1e-9:
+            raise ArithmeticError("Unreconciled opening sale")
+        errors.append(error)
+        dd = (nav/np.maximum.accumulate(np.r_[initial, nav])[1:]-1).min()
+        np.testing.assert_allclose([row.total_return, row.max_drawdown, row.starting_nav, row.ending_nav],
+                                   [nav[-1]/initial-1, dd, initial, nav[-1]], atol=1e-9, rtol=0)
+    evidence = daily.loc[(daily["sample"] == "course") & daily.execution.eq("staged") & daily.cost_bps.eq(fees)]
+    staged_evidence(evidence, root, params["annual_trading_days"])
+    return {"scenarios": len(summary), "daily_rows": len(daily), "rebalances": len(logs),
+            "max_abs_nav_error": max(errors), "passed": True}
+
+
+def staged_evidence(daily: pd.DataFrame, root: Path, annual: int) -> None:
+    """以相同的交易规则和成本，在所有备选方案之间同时评估夏普差。"""
+    wide = daily.pivot(index="date", columns="strategy", values="return_net").sort_index()
+    alternatives = [name for name in wide if name != CONTROL]
+    returns = wide[[CONTROL, *alternatives]].to_numpy()
+    if not np.isfinite(returns).all():
+        raise ValueError("Unaligned daily paths")
+
+    def differences(matrix):
+        sharpe = matrix.mean(axis=-2)/matrix.std(axis=-2, ddof=1)*np.sqrt(annual)
+        return sharpe[..., 1:] - sharpe[..., :1]
+
+    n = len(returns)
+    observed = differences(returns)
+    results = []
+    for block in (21, 63):
+        rng = np.random.default_rng(20261210)
+        draws = []
+        for _ in range(40):
+            start = rng.integers(0, n, (50, (n+block-1)//block))
+            idx = (start[..., None] + np.arange(block)).reshape(50, -1)[:, :n] % n
+            draws.append(differences(returns[idx]))
+        sims = np.concatenate(draws)
+        radius = np.quantile(np.abs(sims-observed).max(axis=1), .95)
+        for j, name in enumerate(alternatives):
+            low, high = np.quantile(sims[:, j], [.025, .975])
+            results.append({"strategy": name, "control": CONTROL, "block_days": block,
+                            "replicates": len(sims), "family_size": len(alternatives),
+                            "sharpe_delta": observed[j], "low_95": low, "high_95": high,
+                            "simultaneous_low_95": observed[j]-radius, "simultaneous_high_95": observed[j]+radius})
+    pd.DataFrame(results).to_csv(root / "staged_uncertainty.csv", index=False, float_format="%.12g")

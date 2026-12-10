@@ -14,9 +14,14 @@ python -m unittest discover -s tests  检查关键边界和时序
 performance_metrics.csv 包含所有策略和成本情景。research_iv_capacity 是相同成交约束
 下的四因子对照，peer 是市值分组模型，peer_breadth 另加市场广度仓位控制。
 validation_samples.csv 分开列出早期样本和拆分股票池。forward_baskets.csv 是年末篮子
-的后续持有检验，期间没有重新选股。历史比较已经用于研究，不是独立的收益承诺。
+的后续持有检验，期间没有重新选股。默认配置另运行 execution_comparison.csv 中的按月换股检验。
+course 为 2018 至 2025 年，earlier 为 2016 年 2 月至 2017 年底。carry 延续年末资产和缓冲状态，
+cash 于首个交易日收盘重新建仓。两者都在 2026 年 6 月 4 日截止，只报告区间回报。
+close_target 用成交收盘价定金额，signal_units 用前一日份额并允许结算时缩量，staged 先在开盘
+卖出再按可用资金下收盘买单。历史比较已用于研究，不能据此保证未来表现。
 """
 import argparse
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -43,6 +48,11 @@ def main() -> None:
     if args.legacy_limits:
         research.append("--legacy-limits")
     subprocess.run(research, check=True)
+    summary = json.loads((output / "run_summary.json").read_text(encoding="utf-8"))
+    if summary["replication_expected"]:
+        subprocess.run([*python, code / "replication.py", *research[len(python)+1:]], check=True)
+    else:
+        print("Fixed-calendar rotation checks skipped for legacy or nonmatching data/settings.")
     subprocess.run([*python, code / "validate_results.py", "--results", output], check=True)
     if args.with_figures:
         subprocess.run([*python, code / "figures.py", "--results", output,
