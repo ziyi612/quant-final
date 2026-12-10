@@ -14,6 +14,7 @@ python code/turnover.py           检验降低换手的交易方法，分解仓�
 python code/persistence.py        逐段剔除检验趋势，比较沪市、深市主板与创业板的同口径结果
 python code/persistence_forward.py 以相同的七个模型复算 2026 年三个股票池的 97 个共同交易日
 python code/fill_risk.py          检查买单部分成交时的风险预算，比较跨库连续账户和独立建仓
+python code/transfer_weights.py   只用其他股票池过去的完整年份估计权重，检查历史最优规则的后续排名
 python run.py --with-figures      同时生成原课程图表
 python run.py --legacy-limits     复核原报告的停牌估值和未复权昨收涨跌停口径
 python -m unittest discover -s tests  检查关键边界和时序
