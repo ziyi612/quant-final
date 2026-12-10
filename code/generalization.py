@@ -192,7 +192,7 @@ def launch_summary(overview):
     return pd.DataFrame(rows)
 
 
-def validate(overview, accounts, orders):
+def validate_accounts(overview, accounts, orders, arms):
     """按实际成交和交易费复算月账，核对跨期移交与各组的比较范围。"""
     expected = set()
     for m, fee in product(p.MARKETS, h.COSTS):
@@ -202,7 +202,7 @@ def validate(overview, accounts, orders):
     summary = overview.set_index(KEYS)
     keys = KEYS+["score", "exposure"]
     stats = accounts.set_index(keys)
-    all_runs = {(*key, *arm) for key, arm in product(expected, ARMS)}
+    all_runs = {(*key, *arm) for key, arm in product(expected, arms)}
     logs = dict(tuple(orders.groupby(keys)))
     if (set(summary.index) != expected or not summary.index.is_unique or not stats.index.is_unique
             or set(stats.index) != all_runs or set(logs) != all_runs):
@@ -230,7 +230,7 @@ def validate(overview, accounts, orders):
             raise ValueError("Incomplete or invalid order ledger")
         dates = t[["signal_date", "date", "completion", "month_end", "days"]].reset_index(drop=True)
         if not dates.equals(calendars.setdefault((label, year), dates)):
-            raise ValueError("Six portfolios or stock pools have different trading dates")
+            raise ValueError("Portfolios or stock pools have different trading dates")
         if label == "carry":
             course = logs[m, fee, "course", 2018, score, exposure]
             initial = [course.closing_nav.iat[-1], course.closing_cash.iat[-1]]
@@ -252,6 +252,11 @@ def validate(overview, accounts, orders):
                                     z.trading_cost_rmb],
                                    [multiple-1, multiple**power-1, after, t.turnover.mean(),
                                     cost.sum()*cfg["initial_capital_rmb"]], rtol=1e-10, atol=1e-9)
+    return summary, stats
+
+
+def validate(overview, accounts, orders):
+    summary, stats = validate_accounts(overview, accounts, orders, ARMS)
     for key, note in summary.iterrows():
         values = {k: stats.loc[(*key, *k), note.measure] for k in ARMS}
         changed = (values[REVISED]-values[BASE])

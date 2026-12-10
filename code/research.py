@@ -267,6 +267,8 @@ def allocation(signal: Signal, held: np.ndarray, spec: dict, cfg: dict,
         exposure = float(spec["confirmed_exposure"][signal.index])
         if not 0.5 <= exposure <= 1.:
             raise ValueError("Invalid breadth position")
+        if spec.get("square_breadth", False):
+            exposure = exposure**2
         weights = weights * exposure
     elif spec["risk_budget"]:
         exposure, risk = risk_budget(bundle, signal, selected, weights, cfg)

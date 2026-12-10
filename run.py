@@ -8,6 +8,7 @@
 """沪深多因子回测。安装上列依赖后在项目根目录运行 python run.py，无需联网获取行情。
 
 python run.py --core-only         只复算沪深核心对照，输出 results_core/study_overview.csv
+python run.py --stability         检验风格权重与下行风险控制，按年份复算，见 results_stability/overview.csv
 python run.py --generalization    对比六种选股和仓位组合，按不同年份建仓，见 results_generalization/overview.csv
 python run.py --capacity-stress   仅复算 180 组规模和冲击情景，输出 results_capacity/capacity_stress_comparison.csv
 python code/cohorts.py            比较不同建仓年份和剔除单年的结果
@@ -129,6 +130,7 @@ def main() -> None:
     parser.add_argument("--core-only", action="store_true", help="仅回放默认规则的核心对照")
     parser.add_argument("--capacity-stress", action="store_true", help="只检验起始资金与冲击成本")
     parser.add_argument("--generalization", action="store_true", help="在三个股票池逐年重开账户，分解选股与仓位贡献")
+    parser.add_argument("--stability", action="store_true", help="比较风格权重、尾部损失和交易成本")
     parser.add_argument("--with-figures", action="store_true")
     parser.add_argument("--legacy-limits", action="store_true")
     args = parser.parse_args()
@@ -136,6 +138,15 @@ def main() -> None:
     output = args.output_dir or project / ("results_legacy" if args.legacy_limits else "results")
     python = [sys.executable, "-B"]
     data = args.data_dir or project / "data"
+    if args.stability:
+        if (args.generalization or args.core_only or args.capacity_stress or args.legacy_limits
+                or args.with_figures or args.config or args.benchmark_path):
+            parser.error("--stability is a separate study with fixed settings")
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(code))
+        from stability import study
+        study(data, args.output_dir or project/"results_stability")
+        return
     if args.generalization:
         if (args.core_only or args.capacity_stress or args.legacy_limits or args.with_figures
                 or args.config or args.benchmark_path):
