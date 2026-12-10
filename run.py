@@ -45,6 +45,13 @@ followup_comparison.csv 是深市后续检验。as_observed 保留当时有报�
 排除 19 只历史不足的股票。为避免把集中缺报价当成退市，深市检验在 2026 年 6 月 2 日截止。
 impact_comparison.csv 按第八讲的平方根冲击模型，分别模拟 5,000 万、1 亿和 3 亿元初始资金。
 在每边 15 个基点基础上另加冲击成本。κ 取 0、0.5、1 作为压力假设，未用实盘成交估计。
+history_comparison.csv 沿用同一规则和初始资金。archive 从 2005 年 2 月到 2014 年底，早于
+原始数据。bridge 从 2015 年 1 月至 2016 年 1 月，部分日期与原预热期重叠，持仓连续，只列
+累计回报。两地各自用同市场同成本的四因子策略作对照，上证综指仅用于说明同期市场表现。
+history_coverage.csv 每月列出可用股票数，数量不足时保留原单股上限和空余现金。history_rolling.csv
+和 history_uncertainty.csv 只使用 archive。history_events.csv 记录日初持仓绝对涨跌达到 50%
+以及末次报价后归零的事件。history_stress.csv 固定原来每日的日初权重，分别去掉上述大涨的
+贡献或按末价收回退出票，只改变当日收益并复利。该表仅用于归因，未重新模拟买卖。
 历史比较已用于研究，不能据此保证未来表现。
 """
 import argparse
@@ -96,7 +103,7 @@ def main() -> None:
     if args.config is None and args.data_dir is None and not args.legacy_limits:
         inputs = ["market.npz", "forward.npz", "transfer.npz", "auctions.npz", "followup.npz"]
         if not args.core_only:
-            inputs.append("exit.npz")
+            inputs.extend(["exit.npz", "history.npz"])
         for name in inputs:
             if not (data / name).is_file():
                 raise FileNotFoundError(f"Missing input in the default study: {name}")
@@ -128,7 +135,9 @@ def main() -> None:
         subprocess.run([*python, code / "followup.py", "check", output, data], check=True)
     if summary.get("exit_input"):
         subprocess.run([*python, code / "liquidation.py", "check", output, data], check=True)
-    subprocess.run([*python, code / "validate_results.py", "--results", output], check=True)
+    if summary.get("history_input"):
+        subprocess.run([*python, code / "history.py", "check", output, data / "history.npz", "--defer-audit"], check=True)
+    subprocess.run([*python, code / "validate_results.py", "--results", output, "--data-dir", data], check=True)
     if args.with_figures:
         subprocess.run([*python, code / "figures.py", "--results", output,
                         "--output", output / "figures"], check=True)

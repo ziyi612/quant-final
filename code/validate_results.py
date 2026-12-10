@@ -133,7 +133,9 @@ def overview_table(root: Path, params: dict, full: pd.DataFrame):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--results", type=Path, default=Path(__file__).resolve().parents[1] / "results")
-    root = parser.parse_args().results
+    parser.add_argument("--data-dir", type=Path, default=Path(__file__).resolve().parents[1] / "data")
+    args = parser.parse_args()
+    root = args.results
     summary = json.loads((root / "run_summary.json").read_text(encoding="utf-8"))
     if not summary.get("all_checks_passed"):
         raise ValueError("Research run incomplete. Start with python run.py")
@@ -165,6 +167,10 @@ def main():
     if summary.get("exit_input"):
         from liquidation import audit as audit_exits
         exits = audit_exits(root, summary["exit_input"], params)
+    history = None
+    if summary.get("history_input"):
+        from history import audit as audit_history
+        history = audit_history(root, summary["history_input"], params, args.data_dir / "history.npz")
     attribution = None
     if settlement:
         from attribution import audit as audit_attribution
@@ -248,7 +254,7 @@ def main():
     pd.DataFrame(risk).to_csv(root / "risk_episodes_and_beta.csv", index=False, encoding="utf-8-sig", float_format="%.12g")
     result = {"all_checks_passed": True, "execution": execution, "rotation": rotation,
               "transfer": transfer, "settlement": settlement, "followup": followup, "overview": overview, "impact": impact,
-              "exits": exits, "attribution": attribution, "independent_check_count": len(checks), "checks": checks,
+              "history": history, "exits": exits, "attribution": attribution, "independent_check_count": len(checks), "checks": checks,
               "paired_comparisons": stats, "risk_episodes": risk,
               "limits": ["Reconciles exported results; does not certify historical data vintages or actual exchange fills.",
                          "HAC intervals describe this fixed historical comparison; model family and signal choices were not preregistered before the historical data existed."]}
@@ -297,6 +303,9 @@ def main():
         print(chosen[["sample", "strategy", "total_return", "benchmark_total_return", "max_drawdown"]]
               .round(4).to_string(index=False))
         print("See study_overview.csv for matched net returns in both markets.")
+    if history:
+        print(f"Checked {history['paths']} historical paths, {history['rebalances']} rebalances. "
+              "See history_comparison.csv for pre-2015 data and the warm-up overlap.")
     if exits:
         sensitivity = pd.read_csv(root/"exit_comparison.csv")
         rows = sensitivity[sensitivity.strategy.eq(CANDIDATE) & sensitivity["sample"].eq("carry")]

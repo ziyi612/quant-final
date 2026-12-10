@@ -179,5 +179,91 @@ class TransferTests(unittest.TestCase):
         self.assertLess(extended.out[added][0], extended.dates[-1].to_datetime64())
 
 
+class ArchiveTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import history as h
+        cls.h = h
+        cls.path = ROOT/"data"/"history.npz"
+        cls.cfg = dict(r.DEFAULT_CONFIG, backtest_start=h.FIRST, backtest_end=h.LAST)
+        cls.b, cls.adv, cls.prices = h.load(cls.path, "sh")
+        cls.signals = [s for s in r.build_signals(cls.b, cls.cfg, adv20=cls.adv) if s.execute_index is not None]
+
+    def test_archive_dates_and_no_duplicate_issuer(self):
+        self.assertEqual(len(self.signals), 132)
+        self.assertEqual(self.signals[0].date, pd.Timestamp("2005-01-31"))
+        self.assertEqual(len(self.b.codes), 1114)
+        self.assertNotIn("600849.SH", self.b.codes)
+        self.assertEqual((self.b.codes == "601607.SH").sum(), 1)
+        self.assertEqual(np.isfinite(self.b.out).sum(), 41)
+        for s in self.signals:
+            self.assertGreaterEqual(s.index, self.cfg["history_window"])
+            day = self.b.dates[s.execute_index+1]
+            quotes, flags = self.prices[day]
+            np.testing.assert_array_equal(flags > 0, np.isfinite(quotes))
+        dates = self.b.dates[[s.execute_index for s in self.signals]]
+        self.assertEqual(list(self.h.samples(dates)), ["archive"]*119+["bridge"]*13)
+
+    def test_archive_does_not_fill_the_portfolio_with_ineligible_names(self):
+        s = min(self.signals, key=lambda signal: signal.eligible.sum())
+        model = next(x for x in r.make_specs(self.cfg) if x["strategy"] == "research_iv_capacity")
+        held = np.ones(len(self.b.codes), dtype=bool)
+        _, ids, w, _, _ = r.allocation(s, held, model, self.cfg, self.b, {})
+        self.assertEqual(len(ids), 23)
+        np.testing.assert_array_equal(np.sort(ids), np.flatnonzero(s.eligible))
+        self.assertLessEqual(w.max(), .02)
+        self.assertAlmostEqual(w.sum(), .46)
+
+    def test_shared_warmup_quotes_match_separate_source_window(self):
+        with np.load(self.path) as x, np.load(ROOT/"data"/"transfer.npz") as y:
+            shared = np.intersect1d(x["dates"], y["dates"])
+            self.assertEqual(len(shared), 264)
+            np.testing.assert_array_equal(x["dates"][-len(shared):], y["dates"][:len(shared)])
+            names, old, new = np.intersect1d(x["sz_codes"], y["codes"], return_indices=True)
+            self.assertEqual(len(names), 1236)
+            np.testing.assert_array_equal(x["sz_returns_e8"][old, -len(shared):],
+                                          y["returns_e8"][new, :len(shared)])
+
+    def test_archive_rejects_unpublished_capital(self):
+        idx, first = period_indices(self.b.dates, self.h.FIRST)
+        counts = self.h.coverage("sh", self.b, self.signals, self.cfg)
+        with np.load(self.path) as data:
+            fields = {k: data[k] for k in ("sh_first", "sh_last", "sh_total_mv", "sh_capital_available",
+                                           "sh_adv20", "sh_pb", "sh_status")}
+            dates = data["dates"]
+        self.h.check_coverage(counts, fields, "sh", dates, first, self.cfg)
+        j = np.flatnonzero(self.signals[0].eligible)[0]
+        fields["sh_capital_available"][j, 0] = dates[idx[0]+1]
+        with self.assertRaisesRegex(ValueError, "Future capital"):
+            self.h.check_coverage(counts, fields, "sh", dates, first, self.cfg)
+
+    def test_bridge_starts_from_prior_close_and_is_not_annualized(self):
+        dates = pd.to_datetime(["2014-12-30", "2014-12-31", "2015-01-05", "2015-01-06"])
+        daily = pd.DataFrame({"market": "sh", "strategy": self.h.CONTROL, "cost_bps": 15,
+                              "sample": self.h.samples(dates), "date": dates, "cash": .2,
+                              "return_net": [0., 1., -.5, .1], "prior": [1., 1., 2., 1.],
+                              "nav": [1., 2., 1., 1.1]})
+        logs = daily.iloc[[0, 2]].assign(turnover=.2, below_target=0)
+        levels = pd.Series([1., 1., 2., 2., 1.], index=dates.insert(0, pd.Timestamp("2014-12-29")))
+        result = self.h.summarize(daily, logs, levels, logs, 252).set_index("sample")
+        self.assertAlmostEqual(result.loc["bridge", "starting_nav"], result.loc["archive", "ending_nav"])
+        self.assertAlmostEqual(result.loc["bridge", "total_return"], -.45)
+        self.assertAlmostEqual(result.loc["bridge", "max_drawdown"], -.5)
+        self.assertAlmostEqual(result.loc["bridge", "sse_composite_price_total"], -.5)
+        self.assertTrue(np.isnan(result.loc["bridge", "annualized_return"]))
+
+    def test_event_pnl_excludes_positions_bought_after_jump(self):
+        from types import SimpleNamespace
+        dates = pd.to_datetime(["2005-01-31", "2005-02-01", "2005-02-02"])
+        panel = SimpleNamespace(marks=np.array([[1., 1.], [2., 3.], [2., 3.]]), dates=dates,
+                                out=np.array(["2005-02-02", "NaT"], dtype="datetime64[D]"),
+                                codes=np.array(["held", "new"]))
+        daily = pd.DataFrame({"date": dates[1:], "prior": [1., 1.2]})
+        events = self.h.opening_events(panel, [np.array([.2, 0.]), np.array([.2, .1])], daily, {})
+        self.assertEqual(events.event.tolist(), ["jump", "write_off"])
+        self.assertEqual(events.code.tolist(), ["held", "held"])
+        np.testing.assert_allclose(events.contribution, [.2, -.4/1.2])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -26,9 +26,9 @@ START = "2016-02-01"
 PREFIXES = ("000", "001", "002", "003")
 
 
-def period_indices(dates):
+def period_indices(dates, start=START):
     ends = month_ends(dates)
-    signals = ends[:-1][dates[ends[:-1]+1] >= pd.Timestamp(START)]
+    signals = ends[:-1][dates[ends[:-1]+1] >= pd.Timestamp(start)]
     return signals, signals+1
 
 
@@ -40,15 +40,18 @@ def pack(bars: Path, financial: Path, market: Path, destination: Path):
     np.savez_compressed(destination, **arrays)
 
 
-def extract_arrays(bars, financial, dates, symbols=None):
+def extract_arrays(bars, financial, dates, symbols=None, *, market="sz", start=START):
     lower, upper = (dates[k].strftime("%Y-%m-%d") for k in (0, -1))
-    signal, execution = period_indices(dates)
+    signal, execution = period_indices(dates, start)
     calendar = {d.strftime("%Y-%m-%d"): i for i, d in enumerate(dates)}
     with closing(readonly(bars)) as db, closing(readonly(financial)) as fin:
+        if market not in ("sh", "sz"):
+            raise ValueError("Unknown historical market")
         if symbols is None:
+            lo, hi = ("sz.000000", "sz.004000") if market == "sz" else ("sh.600000", "sh.606000")
             symbols = [row[0] for row in db.execute(
-                "SELECT DISTINCT code FROM daily_bars WHERE code>='sz.000000' AND code<'sz.004000' "
-                "AND adjustflag='3' AND date BETWEEN ? AND ? ORDER BY code", (lower, upper))]
+                "SELECT DISTINCT code FROM daily_bars WHERE code>=? AND code<? "
+                "AND adjustflag='3' AND date BETWEEN ? AND ? ORDER BY code", (lo, hi, lower, upper))]
         symbols = sorted({PERMANENT.get(code, code) for code in symbols})
         n, m = len(dates), len(symbols)
         if not m:
@@ -110,7 +113,7 @@ def extract_arrays(bars, financial, dates, symbols=None):
                 if cap:
                     mv[j, k] = cap[2]*close[i]/10000
                     known[j, k] = max(np.datetime64(cap[0]), np.datetime64(cap[1])+np.timedelta64(1, "D"))
-    return dict(codes=np.array([code[3:]+".SZ" for code in symbols]),
+    return dict(codes=np.array([code[3:]+"."+market.upper() for code in symbols]),
                 dates=dates.to_numpy("datetime64[D]"), first=first, last=last, status=status,
                 returns_e8=change, adv20=adv, pb=pb, pe_ttm=pe, total_mv=mv,
                 capital_available=known, opening=opening)
@@ -124,16 +127,17 @@ def load_panel(path: Path, market: Path):
     return from_arrays(x, calendar, index, path)
 
 
-def from_arrays(x, calendar, index, path):
+def from_arrays(x, calendar, index, path, *, market="sz", start=START):
     codes = x["codes"]
     dates = pd.DatetimeIndex(calendar, name="date")
-    signals, executions = period_indices(dates)
+    signals, executions = period_indices(dates, start)
+    prefixes = {"sz": PREFIXES, "sh": ("600", "601", "603", "605")}[market]
     n, m = len(dates), len(codes)
     if (not np.array_equal(calendar, x["dates"]) or dates.has_duplicates or not dates.is_monotonic_increasing
-            or len(np.unique(codes)) != m or not all(code.endswith(".SZ") and code.startswith(PREFIXES)
+            or len(np.unique(codes)) != m or not all(code.endswith("."+market.upper()) and code.startswith(prefixes)
                                                      for code in codes)):
         raise ValueError("Unexpected transfer calendar or universe")
-    if any("sz."+code[:6] in PERMANENT for code in codes):
+    if any(market+"."+code[:6] in PERMANENT for code in codes):
         raise ValueError("Historical ticker aliases must be consolidated before loading")
     first, last = x["first"], x["last"]
     if (first.shape != (m,) or last.shape != (m,) or (first < 0).any() or (last >= n).any()

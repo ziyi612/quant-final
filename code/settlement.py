@@ -20,7 +20,7 @@ from robustness import CANDIDATE, CONTROL
 STYLES = (CONTROL, "iv_breadth", "peer", CANDIDATE)
 
 
-def get_openings(db, exchange, codes, second):
+def get_openings(db, exchange, codes, second, *, keep_status=False):
     days = {d.strftime("%Y-%m-%d"): i for i, d in enumerate(second)}
     query = ("SELECT date,open,preclose,tradestatus,volume,isST FROM daily_bars "
              "WHERE code=? AND adjustflag='3' AND date IN (" + ",".join("?" for _ in days) + ")")
@@ -31,7 +31,7 @@ def get_openings(db, exchange, codes, second):
         for d, op, prior, traded, volume, st in dated_rows(db, query, symbol, *days):
             if traded == 1 and (volume or 0) > 0 and (op or 0) > 0 and (prior or 0) > 0:
                 relative[days[d], j] = op/prior
-                if exchange == "sz":
+                if exchange == "sz" or keep_status:
                     status[days[d], j] = 1 + 2*st
     return relative, status
 

@@ -405,17 +405,17 @@ def window_checks(returns: pd.DataFrame, annual: int, months: int = 36):
     return rolling, omitted
 
 
-def transfer_evidence(root, shanghai, shenzhen, annual, prefix="transfer"):
+def transfer_evidence(root, shanghai, shenzhen, annual, prefix="transfer", samples=("earlier", "course")):
     """每次对两地同时抽取同一段交易日，保留市场共同波动，不重复计算样本数。"""
     rows, by_year, rolling, omitted = [], [], [], []
-    for sample in ("earlier", "course"):
+    for sample in samples:
         def paired(table):
             data = table[table["sample"].eq(sample) & table.strategy.isin((CONTROL, CANDIDATE))]
             return data.pivot(index="date", columns="strategy", values="return_net")[[CONTROL, CANDIDATE]]
         sh, sz = paired(shanghai), paired(shenzhen)
         if not sh.index.equals(sz.index):
             raise ValueError("Cannot resample markets on different dates")
-        if sample == "course":
+        if sample == samples[-1]:
             for name, panel in (("sh", sh), ("sz", sz)):
                 windows, years = window_checks(panel, annual)
                 rolling.extend(dict(market=name, **entry) for entry in windows)
