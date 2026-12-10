@@ -8,9 +8,14 @@ import hashlib
 import json
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+
+from adaptive import Forecast, market_breadth, peer_score, risk_budget, trade_limits, walk_forward
+from forward import AS_OF, check_forward
+from robustness import CANDIDATE, CONTROL, score_attribution, score_audit
+from market_data import Bundle, load_bundle, sha256, month_ends
 
 import numpy as np
 import pandas as pd
@@ -21,7 +26,7 @@ DEFAULT_CONFIG = {
     "project_title": "沪市价值与低风险多因子策略：选股信号、持仓权重与交易成本",
     "role": "公募主动量化",
     "data_dir": "data",
-    "benchmark_path": "data/csi300_daily.csv",
+    "benchmark_path": None,
     "benchmark_name": "CSI300_price_index",
     "warmup_start": "2015-01-01",
     "backtest_start": "2018-01-01",
@@ -50,6 +55,8 @@ DEFAULT_CONFIG = {
     "star_limit_proxy": 0.198,
     "st_limit_proxy": 0.048,
     "capacity_participation": 0.05,
+    "initial_capital_rmb": 100_000_000,
+    "annual_risk_budget": 0.18,
     "capacity_execution_days": 3,
     "annual_trading_days": 252,
     "assumed_risk_free_rate": 0.0,
@@ -90,28 +97,6 @@ def save_csv(frame: pd.DataFrame, path: Path) -> None:
     frame.to_csv(path, index=False, encoding="utf-8-sig", float_format="%.12g")
 
 
-def sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-@dataclass
-class Bundle:
-    frames: dict[str, pd.DataFrame]
-    dates: pd.DatetimeIndex
-    codes: np.ndarray
-    adjusted: pd.DataFrame
-    marks: np.ndarray
-    ipo: np.ndarray
-    out: np.ndarray
-    names: dict[str, str]
-    benchmark: pd.Series
-    manifest: list[dict]
-
-
 @dataclass
 class Signal:
     index: int
@@ -124,54 +109,6 @@ class Signal:
     volatility: np.ndarray
 
 
-def load_bundle(cfg: dict) -> Bundle:
-    root = Path(cfg["data_dir"])
-    frames, manifest = {}, []
-    for field in ["close", "adj_factor", "pb", "total_mv", "is_st", "vol", "amount"]:
-        path = root / f"{field}_sh.csv"
-        f = pd.read_csv(path, index_col=0, parse_dates=True)
-        f = f.loc[cfg["warmup_start"]:cfg["backtest_end"]].astype(float)
-        if not f.index.is_unique or not f.columns.is_unique or not f.index.is_monotonic_increasing:
-            raise ValueError(f"Nonunique or unsorted keys: {path}")
-        if frames:
-            base = frames["close"]
-            if not f.index.equals(base.index) or not f.columns.equals(base.columns):
-                raise ValueError(f"Date/security alignment mismatch: {path}")
-        frames[field] = f
-        manifest.append({"field": field, "path": path.name, "bytes": path.stat().st_size,
-                         "sha256": sha256(path), "rows": len(f), "columns": len(f.columns),
-                         "first_date": str(f.index[0].date()), "last_date": str(f.index[-1].date())})
-    close = frames["close"]
-    dates, codes = close.index, close.columns.to_numpy(dtype=str)
-    basic_path = root / "sse_stock_basic.csv"
-    basic = pd.read_csv(basic_path, dtype={"code": str})
-    basic["ts_code"] = basic["code"].str.replace("sh.", "", regex=False) + ".SH"
-    if basic.ts_code.duplicated().any():
-        raise ValueError("Duplicate security metadata")
-    basic = basic.set_index("ts_code").reindex(codes)
-    ipo = pd.to_datetime(basic.ipoDate, errors="coerce").to_numpy(dtype="datetime64[D]")
-    out = pd.to_datetime(basic.outDate, errors="coerce").to_numpy(dtype="datetime64[D]")
-    names = basic.code_name.fillna("").to_dict()
-    adjusted = (close * frames["adj_factor"]).where(close.gt(0) & frames["adj_factor"].gt(0))
-    adjusted = adjusted.ffill()
-    marks = np.nan_to_num(adjusted.to_numpy(), nan=0.0)
-    bp = Path(cfg["benchmark_path"])
-    bm = pd.read_csv(bp)
-    if "code" in bm and not set(bm.code.dropna().astype(str)).issubset({"sh.000300", "000300.SH", "000300"}):
-        raise ValueError("Benchmark code is not the supplied CSI300 series")
-    benchmark = pd.Series(pd.to_numeric(bm.close, errors="raise").to_numpy(),
-                          index=pd.to_datetime(bm.date), name="benchmark_close")
-    if not benchmark.index.is_unique:
-        raise ValueError("Duplicate benchmark dates")
-    benchmark = benchmark.reindex(dates)
-    if benchmark.isna().any():
-        raise ValueError("Missing benchmark observations; no silent filling")
-    for path, kind in [(basic_path, "security_metadata"), (bp, "CSI300_price_index")]:
-        manifest.append({"field": kind, "path": path.name, "bytes": path.stat().st_size,
-                         "sha256": sha256(path)})
-    return Bundle(frames, dates, codes, adjusted, marks, ipo, out, names, benchmark, manifest)
-
-
 def preprocess(raw: np.ndarray, eligible: np.ndarray, cfg: dict) -> np.ndarray:
     z = np.full_like(raw, np.nan, dtype=float)
     if not eligible.any():
@@ -180,6 +117,7 @@ def preprocess(raw: np.ndarray, eligible: np.ndarray, cfg: dict) -> np.ndarray:
     median = np.median(x, axis=0)
     mad = np.median(np.abs(x - median), axis=0)
     width = cfg["mad_multiplier"] * cfg["mad_consistency_factor"] * mad
+    width = np.where(width > 0, width, np.inf)
     clipped = np.clip(x, median - width, median + width)
     std = clipped.std(axis=0, ddof=cfg["zscore_ddof"])
     z[eligible] = np.divide(clipped - clipped.mean(axis=0), std,
@@ -217,10 +155,10 @@ def build_signals(bundle: Bundle, cfg: dict) -> list[Signal]:
     adv = f["amount"].rolling(cfg["adv_window"], min_periods=cfg["adv_min_observations"]).mean()
     history = f["close"].rolling(cfg["history_window"], min_periods=1).count()
     idx = bundle.dates
-    month_ends = np.flatnonzero(np.r_[idx.to_period("M")[:-1] != idx.to_period("M")[1:], True])
+    signal_indices = month_ends(idx)
     first_signal_month = (pd.Timestamp(cfg["backtest_start"]) - pd.offsets.MonthEnd(1)).to_period("M")
     result = []
-    for i in month_ends:
+    for i in signal_indices:
         if idx[i].to_period("M") < first_signal_month:
             continue
         pb, mv = f["pb"].iloc[i].to_numpy(), f["total_mv"].iloc[i].to_numpy()
@@ -232,26 +170,25 @@ def build_signals(bundle: Bundle, cfg: dict) -> list[Signal]:
     return result
 
 
-def independent_causal_signal(bundle: Bundle, i: int, cfg: dict,
-                              perturb_future: bool = False) -> Signal:
-    frames = {}
-    for field, frame in bundle.frames.items():
-        values = frame.to_numpy(copy=True)
-        if perturb_future:
-            values[i + 1:] = (values[i + 1:] * 7 + 123) if field != "is_st" else 1
-        frames[field] = values[:i + 1]
-    ap = pd.DataFrame(frames["close"] * frames["adj_factor"]).ffill().to_numpy()
-    pb, mv = frames["pb"][-1], frames["total_mv"][-1]
+def independent_causal_signal(bundle: Bundle, i: int, cfg: dict) -> Signal:
+    """用截至 i 的小窗口独立复算，不读取已生成的因子表。"""
+    f = bundle.frames
+    lo = i - max(cfg["history_window"], cfg["volatility_window"])
+    price = f["close"].iloc[lo:i+1].to_numpy()
+    adj = f["adj_factor"].iloc[lo:i+1].to_numpy()
+    ap = pd.DataFrame(np.where((price > 0) & (adj > 0), price * adj, np.nan)).ffill().to_numpy()
+    pb, mv = (f[k].iloc[i].to_numpy() for k in ("pb", "total_mv"))
     daily = np.divide(ap[1:], ap[:-1], out=np.full_like(ap[1:], np.nan), where=ap[:-1] > 0) - 1
     lastret = daily[-cfg["volatility_window"]:]
-    cnt = np.isfinite(lastret).sum(axis=0)
-    enough = cnt >= cfg["volatility_min_observations"]
-    risk = np.full(lastret.shape[1], np.nan)
+    enough = np.isfinite(lastret).sum(axis=0) >= cfg["volatility_min_observations"]
+    risk = np.full(len(pb), np.nan)
     risk[enough] = -np.nanstd(lastret[:, enough], axis=0, ddof=1)
     momentum = ap[-1 - cfg["momentum_short_skip"]] / ap[-1 - cfg["history_window"]] - 1
-    amounts = frames["amount"][-cfg["adv_window"]:]
-    adv = np.mean(amounts, axis=0)  # any missing observation invalidates a 20-day ADV
-    history = np.isfinite(frames["close"][-cfg["history_window"]:]).sum(axis=0)
+    amounts = f["amount"].iloc[i+1-cfg["adv_window"]:i+1].to_numpy()
+    count = np.isfinite(amounts).sum(axis=0)
+    adv = np.divide(np.nansum(amounts, axis=0), count, out=np.full(len(pb), np.nan),
+                    where=count >= cfg["adv_min_observations"])
+    history = np.isfinite(price[-cfg["history_window"]:]).sum(axis=0)
     raw = np.column_stack([1 / pb, -np.log(mv), momentum, risk])
     return signal_from_raw(bundle, i, raw, adv, history, cfg)
 
@@ -293,19 +230,30 @@ def inverse_volatility_weights(volatility: np.ndarray, cap: float) -> np.ndarray
     return weights
 
 
-def allocation(signal: Signal, held: np.ndarray, spec: dict, cfg: dict) -> tuple:
-    score = np.nan_to_num(signal.z, nan=0) @ spec["weights"]
+def allocation(signal: Signal, held: np.ndarray, spec: dict, cfg: dict,
+               bundle: Bundle, forecasts: dict) -> tuple:
+    model = spec["model"]
+    score = (forecasts[signal.index].scores[model] if model else
+             np.nan_to_num(signal.z, nan=0) @ spec["weights"])
     selected = ranked_selection(score, signal.eligible, held, spec["holdings"], spec["buffer"])
     if spec["allocation"] == "inverse_volatility":
         weights = inverse_volatility_weights(signal.volatility[selected], cfg["inverse_volatility_weight_cap"])
     else:
         weights = np.full(len(selected), 1 / len(selected)) if len(selected) else np.empty(0)
-    return score, selected, weights
+    exposure, risk = 1.0, np.nan
+    if spec["risk_budget"] == "breadth":
+        _, exposure = market_breadth(bundle, signal)
+        weights = weights * exposure
+    elif spec["risk_budget"]:
+        exposure, risk = risk_budget(bundle, signal, selected, weights, cfg)
+        weights = weights * exposure
+    return score, selected, weights, exposure, risk
 
 
 def rebalance(units: np.ndarray, cash: float, marks: np.ndarray, selected: np.ndarray,
               can_buy: np.ndarray, can_sell: np.ndarray, cost: float,
-              target_weights: np.ndarray | None = None) -> tuple:
+              target_weights: np.ndarray | None = None,
+              limits: np.ndarray | None = None) -> tuple:
     """Trade against pretrade-NAV dollar targets, freezing blocked positions."""
     values = units * marks
     nav = float(cash + values.sum())
@@ -313,11 +261,17 @@ def rebalance(units: np.ndarray, cash: float, marks: np.ndarray, selected: np.nd
     if len(selected):
         target[selected] = nav / len(selected) if target_weights is None else nav * target_weights
     sells = np.where(can_sell, np.maximum(values - target, 0), 0)
+    if limits is not None:
+        if not np.isfinite(limits).all() or (limits < 0).any():
+            raise ValueError("Invalid trade limits")
+        sells = np.minimum(sells, limits)
     units = units.copy()
     units -= np.divide(sells, marks, out=np.zeros_like(sells), where=marks > 0)
     cash += float(sells.sum() * (1 - cost))
     aftersell = units * marks
     requests = np.where(can_buy, np.maximum(target - aftersell, 0), 0)
+    if limits is not None:
+        requests = np.minimum(requests, limits)
     required = float(requests.sum() * (1 + cost))
     scale = min(1.0, max(0.0, cash) / required) if required > 0 else 0.0
     buys = requests * scale
@@ -332,17 +286,24 @@ def rebalance(units: np.ndarray, cash: float, marks: np.ndarray, selected: np.nd
     return units, cash, buys, sells, fees
 
 
-def trade_masks(bundle: Bundle, i: int, cfg: dict, terminated: np.ndarray | None = None) -> tuple:
+def trade_masks(bundle: Bundle, i: int, cfg: dict) -> tuple:
     close = bundle.frames["close"].iloc[i].to_numpy()
     vol = bundle.frames["vol"].iloc[i].to_numpy()
     can = np.isfinite(close) & (close > 0) & np.isfinite(vol) & (vol > 0)
-    if terminated is not None:
-        can &= ~terminated
-    previous = bundle.frames["close"].iloc[:i].ffill().iloc[-1].to_numpy() if i else close
+    # 前一有效复权标记除以当日复权因子，避免把除权日的价格跳空当成跌停。
+    factor = bundle.frames["adj_factor"].iloc[i].to_numpy()
+    can &= np.isfinite(factor) & (factor > 0)
+    previous = np.divide(bundle.marks[i-1], factor, out=np.full_like(close, np.nan), where=factor > 0)
     delta = np.divide(close, previous, out=np.full_like(close, np.nan), where=previous > 0) - 1
-    limit = np.where(np.char.startswith(bundle.codes, "688") | np.char.startswith(bundle.codes, "689"),
-                     cfg["star_limit_proxy"], cfg["mainboard_limit_proxy"])
-    limit = np.where(bundle.frames["is_st"].iloc[i].to_numpy() == 1, cfg["st_limit_proxy"], limit)
+    star = np.char.startswith(bundle.codes, "688") | np.char.startswith(bundle.codes, "689")
+    st = bundle.frames["is_st"].iloc[i].to_numpy() == 1
+    limit = np.where(st, cfg["st_limit_proxy"], cfg["mainboard_limit_proxy"])
+    limit = np.where(star, cfg["star_limit_proxy"], limit)
+    if cfg.get("legacy_limits"):
+        # 保留原报告用的未复权昨收比较，便于复核历史表格。
+        previous = bundle.frames["close"].iloc[:i].ffill().iloc[-1].to_numpy()
+        delta = np.divide(close, previous, out=np.full_like(close, np.nan), where=previous > 0) - 1
+        limit = np.where(st, cfg["st_limit_proxy"], limit)
     if cfg["approximate_price_limit_filter"]:
         return can & (delta < limit), can & (delta > -limit)
     return can.copy(), can.copy()
@@ -354,9 +315,11 @@ def make_specs(cfg: dict) -> list[dict]:
     for weights in [baseline, research]:
         if (weights < 0).any() or not np.isclose(weights.sum(), 1):
             raise ValueError("Factor weights must be nonnegative and sum to one")
-    def spec(name, weights, n=None, buffer=None, bps=None, terminal="zero", allocation="equal"):
+    def spec(name, weights, n=None, buffer=None, bps=None, terminal="zero", allocation="equal",
+             model=None, risk_budget=False, capital=0):
         return {"strategy": name, "weights": weights,
-                "allocation": allocation,
+                "allocation": allocation, "model": model, "risk_budget": risk_budget,
+                "initial_capital": capital,
                 "holdings": cfg["main_holdings"] if n is None else n,
                 "buffer": cfg["buffer_multiple"] if buffer is None else buffer,
                 "cost_bps": cfg["one_way_cost_bps"] if bps is None else bps, "terminal": terminal}
@@ -378,11 +341,48 @@ def make_specs(cfg: dict) -> list[dict]:
     result.append(spec("research_iv", research, allocation="inverse_volatility"))
     for bps in cfg["cost_scenarios_bps"]:
         result.append(spec(f"research_iv_cost{bps}bp", research, bps=bps, allocation="inverse_volatility"))
+    # 对照组只改变一个环节。所有新方案均受相同的事前成交额限制。
+    capital = cfg["initial_capital_rmb"]
+
+    def constrained(name, model=None, risk=False, bps=None, size=capital, terminal="zero"):
+        return spec(name, research, bps=bps, allocation="inverse_volatility",
+                    model=model, risk_budget=risk, capital=size, terminal=terminal)
+
+    result.extend([
+        constrained("research_iv_capacity"),
+        constrained("seven_fixed", "fixed"),
+        constrained("seven_adaptive", "central"),
+        constrained("adaptive_risk", "central", True),
+        constrained("adaptive_short", "short", True),
+        constrained("adaptive_long", "long", True),
+        constrained("iv_breadth", risk="breadth"),
+        constrained("anchor_breadth", "anchor_central", "breadth"),
+        constrained("peer_global", "peer1"),
+        constrained("peer", "peer5"),
+        constrained("peer_breadth", "peer5", "breadth"),
+        constrained("peer_three", "peer3", "breadth"),
+        constrained("peer_ten", "peer10", "breadth"),
+        constrained("peer_large", "peer5", "breadth", size=capital * 3),
+        constrained("peer_terminal_upper", "peer5", "breadth", terminal="last_mark_cash"),
+        constrained("anchor_raw", "anchor_raw"),
+        constrained("anchor", "anchor_central"),
+        constrained("anchor_short", "anchor_short"),
+        constrained("anchor_long", "anchor_long"),
+        constrained("anchor_large", "anchor_central", size=capital * 3),
+        constrained("anchor_terminal_upper", "anchor_central", terminal="last_mark_cash"),
+        constrained("adaptive_large", "central", True, size=capital * 3),
+        constrained("adaptive_terminal_upper", "central", True, terminal="last_mark_cash"),
+    ])
+    for bp in cfg["cost_scenarios_bps"]:
+        result.extend([constrained(f"peer_breadth_cost{bp}bp", "peer5", "breadth", bps=bp),
+                       constrained(f"anchor_cost{bp}bp", "anchor_central", bps=bp),
+                       constrained(f"research_iv_capacity_cost{bp}bp", bps=bp),
+                       constrained(f"adaptive_risk_cost{bp}bp", "central", True, bps=bp)])
     return result
 
 
 def simulate(bundle: Bundle, signals: list[Signal], spec: dict, cfg: dict,
-             all_trade_masks: dict[int, tuple]) -> dict:
+             all_trade_masks: dict[int, tuple], forecasts: dict) -> dict:
     start = int(bundle.dates.searchsorted(pd.Timestamp(cfg["backtest_start"])))
     end = int(bundle.dates.searchsorted(pd.Timestamp(cfg["backtest_end"]), side="right"))
     schedule = {s.execute_index: s for s in signals if s.execute_index is not None
@@ -391,14 +391,16 @@ def simulate(bundle: Bundle, signals: list[Signal], spec: dict, cfg: dict,
     cash, previous_nav, gross_nav = 1.0, 1.0, 1.0
     terminated = np.zeros(len(bundle.codes), dtype=bool)
     daily, holdings, trades, rebalances, events = [], [], [], [], []
-    targets = []
+    targets, constraints = [], []
+    capital = spec["initial_capital"]
     max_weight_error = 0.0
     min_cash, min_units = 1.0, 0.0
     for i in range(start, end):
         date, marks = bundle.dates[i], bundle.marks[i]
         if i in schedule:
             signal = schedule[i]
-            scores, selected, target_weights = allocation(signal, units > 0, spec, cfg)
+            scores, selected, target_weights, exposure, risk = allocation(
+                signal, units > 0, spec, cfg, bundle, forecasts)
         due = ~np.isnat(bundle.out) & (bundle.out <= np.datetime64(date.date())) & ~terminated
         for j in np.flatnonzero(due & (units > 0)):
             value = float(units[j] * marks[j])
@@ -416,7 +418,7 @@ def simulate(bundle: Bundle, signals: list[Signal], spec: dict, cfg: dict,
         gross_nav *= 1 + gross_return
         fee = bought = sold = 0.0
         if i in schedule:
-            if spec["strategy"] in ("research", "research_iv"):
+            if spec["strategy"] in ("research", "research_iv", "research_iv_capacity", "seven_fixed", "seven_adaptive", "adaptive_risk", "anchor", "peer_breadth", "iv_breadth"):
                 targets.extend({"strategy": spec["strategy"], "signal_date": signal.date,
                                 "execution_date": date, "code": bundle.codes[j],
                                 "target_weight": weight,
@@ -425,14 +427,38 @@ def simulate(bundle: Bundle, signals: list[Signal], spec: dict, cfg: dict,
             buyable, sellable = all_trade_masks[i]
             buyable, sellable = buyable & ~terminated, sellable & ~terminated
             before_units = units.copy()
+            limits = trade_limits(signal.adv, capital, cfg["capacity_participation"]) if capital else None
             units, cash, buys, sells, fee = rebalance(
                 units, cash, marks, selected, buyable, sellable, spec["cost_bps"] / 10000,
-                target_weights if spec["allocation"] == "inverse_volatility" else None)
+                target_weights if spec["allocation"] == "inverse_volatility" else None, limits)
             bought, sold = float(buys.sum()), float(sells.sum())
             nav = float(cash + np.dot(units, marks))
             weights = units * marks / nav
             changes = (buys + sells) / pre_nav
             traded_idx = np.flatnonzero(changes > 1e-12)
+            if limits is not None:
+                desired = -before_units * marks
+                desired[selected] += pre_nav * target_weights
+                possible = np.where(desired > 0, buyable, sellable)
+                orders = np.abs(desired) > 1e-12
+                clipped = orders & possible & (np.abs(desired) > limits + 1e-12)
+                valid = np.isfinite(signal.adv) & (signal.adv > 0)
+                if ((buys + sells) > limits + 1e-12).any():
+                    raise AssertionError("Daily participation budget exceeded")
+                constraints.append({
+                    "strategy": spec["strategy"], "signal_date": signal.date, "execution_date": date,
+                    "initial_capital_rmb": capital, "pretrade_assets_rmb": pre_nav * capital,
+                    "intended_orders": int(orders.sum()), "market_blocked": int((orders & ~possible).sum()),
+                    "missing_adv_blocked": int((clipped & ~valid).sum()),
+                    "liquidity_clipped": int((clipped & valid).sum()),
+                    "requested_rmb": np.abs(desired).sum() * capital,
+                    "filled_rmb": (bought + sold) * capital,
+                    "unfilled_rmb": np.abs(desired - buys + sells).sum() * capital,
+                    "max_participation": np.divide((buys + sells) * capital, signal.adv * 1000,
+                                                    out=np.zeros_like(buys), where=valid).max(),
+                    "forecast_volatility": risk, "risk_scale": exposure, "target_equity": target_weights.sum(),
+                    "realized_equity": float(weights.sum()), "max_realized_weight": weights.max(),
+                })
             valid_capacity = traded_idx[np.isfinite(signal.adv[traded_idx]) & (signal.adv[traded_idx] > 0)]
             capacity = (signal.adv[valid_capacity] * 1000 * cfg["capacity_participation"]
                         * cfg["capacity_execution_days"] / changes[valid_capacity])
@@ -491,7 +517,7 @@ def simulate(bundle: Bundle, signals: list[Signal], spec: dict, cfg: dict,
     return {"spec": spec, "daily": pd.DataFrame(daily), "holdings": pd.DataFrame(holdings),
             "trades": pd.DataFrame(trades), "rebalances": pd.DataFrame(rebalances),
             "terminal_events": pd.DataFrame(events), "targets": pd.DataFrame(targets),
-            "last_units": units, "last_cash": cash,
+            "last_units": units, "last_cash": cash, "constraints": pd.DataFrame(constraints),
             "validation": {"strategy": spec["strategy"], "maximum_weight_cash_sum_error": max_weight_error,
                            "minimum_cash": min_cash, "minimum_units": min_units}}
 
@@ -585,13 +611,18 @@ def nw_mean_t(values: np.ndarray, lag: int = 3) -> float:
     return float(x.mean() / np.sqrt(lrv / n)) if lrv > 0 else np.nan
 
 
-def summarize_ic(frame: pd.DataFrame) -> pd.DataFrame:
+def periods(cfg: dict):
+    start, end = cfg["backtest_start"], cfg["backtest_end"]
+    dev, test = cfg["development_end"], cfg["holdout_start"]
+    return [("full", start, end), (f"front_{start[:4]}_{dev[:4]}", start, dev),
+            (f"historical_holdout_{test[:4]}_{end[:4]}", test, end)]
+
+
+def summarize_ic(frame: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     result = []
     for factor, group in frame.groupby("factor", sort=False):
-        for period, lo, hi in [("full", "2017-12-01", "2025-12-31"),
-                               ("front_2018_2020", "2017-12-01", "2020-11-30"),
-                               ("historical_holdout_2021_2025", "2020-12-01", "2025-12-31")]:
-            g = group[group.signal_date.between(lo, hi) & ~group.partial_final_period]
+        for period, lo, hi in periods(cfg):
+            g = group[group.execution_date.between(lo, hi) & ~group.partial_final_period]
             x = g.rank_ic.to_numpy()
             std = np.std(x, ddof=1) if len(x) > 1 else np.nan
             result.append({"factor": factor, "period": period, "complete_periods": len(x),
@@ -643,7 +674,11 @@ def performance(returns: np.ndarray, benchmark: np.ndarray, annual: int = 252) -
     active = returns - benchmark
     te = float(np.std(active, ddof=1) * np.sqrt(annual))
     cagr, bmcagr = wealth ** (annual / n) - 1, bmwealth ** (annual / n) - 1
-    return {"observations": n, "total_return": wealth - 1, "annualized_return": cagr,
+    downside = np.sqrt(np.mean(np.minimum(returns, 0) ** 2) * annual)
+    worst_count = max(1, math.ceil(n * 0.05))
+    return {"sortino_rf0": returns.mean() * annual / downside if downside > 0 else np.nan,
+            "daily_cvar95_loss": -np.sort(returns)[:worst_count].mean(),
+            "observations": n, "total_return": wealth - 1, "annualized_return": cagr,
             "annualized_volatility": vol, "sharpe_rf0": returns.mean()*annual/vol if vol > 0 else np.nan,
             "max_drawdown": float(dd.min()), "benchmark_total_return": bmwealth - 1,
             "benchmark_annualized_return": bmcagr, "annualized_return_minus_benchmark": cagr-bmcagr,
@@ -655,9 +690,7 @@ def performance(returns: np.ndarray, benchmark: np.ndarray, annual: int = 252) -
 def build_period_metrics(run: dict, benchmark_returns: pd.Series, cfg: dict) -> pd.DataFrame:
     result = []
     d = run["daily"]
-    for name, lo, hi in [("full", cfg["backtest_start"], cfg["backtest_end"]),
-                         ("front_2018_2020", cfg["backtest_start"], cfg["development_end"]),
-                         ("historical_holdout_2021_2025", cfg["holdout_start"], cfg["backtest_end"])]:
+    for name, lo, hi in periods(cfg):
         part = d[d.date.between(lo, hi)]
         b = benchmark_returns.reindex(part.date).to_numpy()
         for kind in ["net", "gross"]:
@@ -667,6 +700,45 @@ def build_period_metrics(run: dict, benchmark_returns: pd.Series, cfg: dict) -> 
                            "terminal_assumption": run["spec"]["terminal"],
                            **performance(part["return_"+kind].to_numpy(), b, cfg["annual_trading_days"])})
     return pd.DataFrame(result)
+
+
+def validation_samples(bundle: Bundle, signals: list[Signal], cfg: dict) -> pd.DataFrame:
+    """早期历史与不相交股票池，各自从现金建仓。股票池拆半时保持每只股票的名义规模。"""
+    records = []
+    stock_fold = np.array([hashlib.sha256(c.encode()).digest()[0] % 2 for c in bundle.codes])
+    subsets = []
+    if (cfg["backtest_start"] == "2018-01-01" and bundle.dates[0] <= pd.Timestamp("2015-01-05")
+            and cfg["history_window"] == 252):
+        older = dict(cfg, backtest_start="2016-02-01", backtest_end="2017-12-31")
+        early_signals = [s for s in build_signals(bundle, older) if s.date < pd.Timestamp("2017-12-01")]
+        subsets.append(("earlier_history", older, early_signals, len(bundle.codes)))
+    for fold in (0, 1):
+        restricted = []
+        for s in signals:
+            eligible = s.eligible & (stock_fold == fold)
+            restricted.append(replace(s, eligible=eligible, z=preprocess(s.raw, eligible, cfg)))
+        half = dict(cfg, main_holdings=max(1, cfg["main_holdings"] // 2),
+                    initial_capital_rmb=cfg["initial_capital_rmb"]/2,
+                    inverse_volatility_weight_cap=min(1., 2*cfg["inverse_volatility_weight_cap"]))
+        subsets.append((f"universe_half_{fold}", half, restricted, int((stock_fold == fold).sum())))
+    for label, params, subset, count in subsets:
+        masks = {s.execute_index: trade_masks(bundle, s.execute_index, params)
+                 for s in subset if s.execute_index is not None}
+        predictions = {s.index: Forecast({"peer5": peer_score(bundle, s)}, {}, np.nan) for s in subset}
+        for spec in make_specs(params):
+            if spec["strategy"] not in (CONTROL, CANDIDATE):
+                continue
+            r = simulate(bundle, subset, spec, params, masks, predictions)
+            daily = r["daily"]
+            benchmark = bundle.benchmark.reindex(daily.date).pct_change(fill_method=None).to_numpy(copy=True)
+            benchmark[0] = 0.
+            records.append({"sample": label, "strategy": spec["strategy"], "codes": count,
+                            "start": daily.date.min(), "end": daily.date.max(),
+                            "initial_capital_rmb": spec["initial_capital"],
+                            "target_holdings": spec["holdings"],
+                            "rebalances": len(r["rebalances"]),
+                            **performance(daily.return_net.to_numpy(), benchmark, cfg["annual_trading_days"])})
+    return pd.DataFrame(records)
 
 
 def unit_checks() -> list[dict]:
@@ -703,34 +775,59 @@ def load_config(config_path: Path | None, data_dir: Path | None, benchmark_path:
         overrides = json.loads(config_path.read_text(encoding="utf-8-sig"))
         cfg.update(overrides)
     for field in ("data_dir", "benchmark_path"):
-        base = config_path.resolve().parent if field in overrides else project
-        cfg[field] = base / cfg[field]
+        if cfg[field] is not None:
+            base = config_path.resolve().parent if field in overrides else project
+            cfg[field] = base / cfg[field]
     if data_dir is not None:
         cfg["data_dir"] = data_dir
-        if "benchmark_path" not in overrides:
-            cfg["benchmark_path"] = data_dir / Path(DEFAULT_CONFIG["benchmark_path"]).name
     if benchmark_path is not None:
         cfg["benchmark_path"] = benchmark_path
+    if not (pd.Timestamp(cfg["warmup_start"]) < pd.Timestamp(cfg["backtest_start"])
+            < pd.Timestamp(cfg["development_end"]) < pd.Timestamp(cfg["holdout_start"])
+            < pd.Timestamp(cfg["backtest_end"])):
+        raise ValueError("Invalid warm-up, development or evaluation dates")
+    if cfg["assumed_risk_free_rate"] != 0:
+        raise ValueError("Reported Sharpe and Sortino ratios use a zero risk-free rate")
+    if (not 0 < cfg["capacity_participation"] <= 1 or cfg["initial_capital_rmb"] <= 0
+            or not 0 < cfg["annual_risk_budget"] <= 1 or cfg["annual_trading_days"] < 1
+            or cfg["history_window"] < 252 or not 1 <= cfg["adv_min_observations"] <= cfg["adv_window"]
+            or cfg["main_holdings"] <= 0 or cfg["buffer_multiple"] < 1
+            or not 0 < cfg["inverse_volatility_weight_cap"] <= 1
+            or not 0 < cfg["momentum_short_skip"] < cfg["history_window"]
+            or not 2 <= cfg["volatility_min_observations"] <= cfg["volatility_window"] <= cfg["history_window"]
+            or cfg["one_way_cost_bps"] < 0 or min(cfg["cost_scenarios_bps"], default=0) < 0):
+        raise ValueError("Invalid risk, history, capital, fee or liquidity settings")
     return cfg
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path)
+    parser.add_argument("--legacy-limits", action="store_true")
     parser.add_argument("--output-dir", default=str(Path(__file__).resolve().parent.parent / "results"))
     parser.add_argument("--data-dir", type=Path)
     parser.add_argument("--benchmark-path", type=Path)
     args = parser.parse_args()
     output = Path(args.output_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
+    # 避免中断后旧摘要让未完成的回测通过独立检查。
+    write_json(output / "run_summary.json", {"all_checks_passed": False})
+    write_json(output / "independent_validation.json", {"all_checks_passed": False})
     cfg = load_config(args.config, args.data_dir, args.benchmark_path)
+    cfg["legacy_limits"] = args.legacy_limits
     parameters = {k: v for k, v in cfg.items() if k not in ("data_dir", "benchmark_path")}
     serialized = json.dumps(parameters, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     parameter_hash = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
     started = time.time()
-    log("Loading original daily tables and checking alignment...")
+    log("Loading market data and checking alignment...")
     bundle = load_bundle(cfg)
+    scripts = sorted(Path(__file__).parent.glob("*.py")) + [Path(__file__).parents[1] / "run.py"]
     write_json(output / "run_manifest.json", {"parameters": parameters, "parameters_sha256": parameter_hash,
+                "source_sha256": {f.name: sha256(f) for f in scripts},
+                "design": {"candidate": CANDIDATE, "execution_matched_control": CONTROL,
+                           "iterations": ["matured-label weighting", "residual scoring", "size peers and breadth"],
+                           "scope": "2018-2025 was examined during model design. Earlier history, disjoint pools and the later fixed basket are separate diagnostics."},
+
                 "config_sha256": sha256(args.config) if args.config is not None else parameter_hash,
                 "research_script_sha256": sha256(Path(__file__)),
                 "data": bundle.manifest, "python": sys.version, "pandas": pd.__version__,
@@ -740,7 +837,16 @@ def main() -> None:
     log("Calculating monthly factors...")
     signals = build_signals(bundle, cfg)
     valid_signals = [s for s in signals if s.execute_index is not None]
+    if not valid_signals or bundle.dates[valid_signals[0].execute_index] != bundle.dates[
+            bundle.dates.searchsorted(pd.Timestamp(cfg["backtest_start"]))]:
+        raise ValueError("Backtest must start with the first trading day of a month")
     masks = {s.execute_index: trade_masks(bundle, s.execute_index, cfg) for s in valid_signals}
+    if valid_signals[0].index < cfg["history_window"]:
+        raise ValueError("Insufficient trading history before the first signal")
+    forecasts, learning = walk_forward(bundle, signals, cfg, masks, one_period_labels)
+    save_csv(learning, output / "factor_learning.csv")
+    peer_audit, peer_models = score_audit(bundle, signals, forecasts, cfg, masks, one_period_labels)
+    save_csv(peer_audit, output / "peer_diagnostics.csv")
     signal_rows, overview = [], []
     for signal in signals:
         overview.append({"signal_date": signal.date, "execution_date": bundle.dates[signal.execute_index]
@@ -756,7 +862,7 @@ def main() -> None:
     del signal_rows
     diagnostics = factor_diagnostics(bundle, signals, cfg, masks)
     save_csv(diagnostics["ic"], output / "factor_ic_monthly.csv")
-    save_csv(summarize_ic(diagnostics["ic"]), output / "factor_ic_summary.csv")
+    save_csv(summarize_ic(diagnostics["ic"], cfg), output / "factor_ic_summary.csv")
     save_csv(diagnostics["groups"], output / "factor_groups_monthly.csv")
     save_csv(diagnostics["coefficients"], output / "cross_sectional_regressions.csv")
     save_csv(diagnostics["cross_correlations"], output / "factor_cross_correlations.csv")
@@ -767,15 +873,23 @@ def main() -> None:
     all_specs = make_specs(cfg)
     for spec in all_specs:
         log(f"Simulating {spec['strategy']} ({len(runs)+1}/{len(all_specs)})...")
-        run = simulate(bundle, signals, spec, cfg, masks)
+        run = simulate(bundle, signals, spec, cfg, masks, forecasts)
         runs[spec["strategy"]] = run
         metrics.append(build_period_metrics(run, benchmark_returns, cfg))
         attribution_frames.append(attribution(run, diagnostics, bundle))
+        if spec["strategy"] == CANDIDATE:
+            parts = score_attribution(run, attribution_frames[-1], peer_models, FACTORS)
+            save_csv(parts, output / "peer_attribution.csv")
     for field, filename in [("daily", "daily_portfolios.csv"), ("holdings", "holdings_monthly.csv"),
                             ("trades", "executed_trades.csv"), ("rebalances", "rebalances.csv"),
                             ("terminal_events", "terminal_events.csv"), ("targets", "allocation_targets.csv")]:
         save_csv(pd.concat([run[field] for run in runs.values()], ignore_index=True), output / filename)
+    save_csv(pd.concat([r["constraints"] for r in runs.values() if not r["constraints"].empty],
+                       ignore_index=True), output / "execution_limits.csv")
     metric_frame = pd.concat(metrics, ignore_index=True)
+    ref = metric_frame[metric_frame.strategy == "baseline"].set_index(["period", "return_type"])
+    metric_frame["annualized_return_minus_baseline"] = metric_frame.annualized_return.to_numpy() - (
+        ref.annualized_return.reindex(pd.MultiIndex.from_frame(metric_frame[["period", "return_type"]])).to_numpy())
     save_csv(metric_frame, output / "performance_metrics.csv")
     attrs = pd.concat(attribution_frames, ignore_index=True)
     save_csv(attrs, output / "return_attribution.csv")
@@ -799,9 +913,7 @@ def main() -> None:
     bm["nav"] = (1 + bm["return"]).cumprod()
     save_csv(bm, output / "benchmark_csi300.csv")
     bm_metrics = []
-    for period, lo, hi in [("full", cfg["backtest_start"], cfg["backtest_end"]),
-                           ("front_2018_2020", cfg["backtest_start"], cfg["development_end"]),
-                           ("historical_holdout_2021_2025", cfg["holdout_start"], cfg["backtest_end"])]:
+    for period, lo, hi in periods(cfg):
         r = benchmark_returns.loc[lo:hi].to_numpy()
         bm_metrics.append({"period": period, **performance(r, r, cfg["annual_trading_days"])})
     save_csv(pd.DataFrame(bm_metrics), output / "benchmark_metrics.csv")
@@ -813,10 +925,16 @@ def main() -> None:
                                    "time_series_exposure_correlation": run["rebalances"][[factor, FACTORS[jj]]].corr().iloc[0, 1]})
     save_csv(pd.DataFrame(style_rows), output / "style_exposure_correlations.csv")
     latest = signals[-1]
-    for name, filename in [("research", "latest_historical_signal_20251231.csv"),
-                           ("research_iv", "latest_iv_signal_20251231.csv")]:
+    candidates = {}
+    for name, label in [("research", "historical"), ("research_iv", "iv"),
+                        ("research_iv_capacity", "iv_capacity"), ("seven_fixed", "seven_fixed"),
+                        ("seven_adaptive", "seven_adaptive"), ("adaptive_risk", "adaptive_risk"),
+                        ("anchor", "anchor"), ("peer", "peer"), ("peer_breadth", "peer_breadth"),
+                        ("iv_breadth", "iv_breadth"), ("anchor_breadth", "anchor_breadth")]:
+        filename = f"latest_{label}_signal_{latest.date:%Y%m%d}.csv"
         run = runs[name]
-        score, selected, weights = allocation(latest, run["last_units"] > 0, run["spec"], cfg)
+        score, selected, weights, _, _ = allocation(latest, run["last_units"] > 0, run["spec"],
+                                                   cfg, bundle, forecasts)
         ordered = np.flatnonzero(latest.eligible)
         ordered = ordered[np.argsort(-score[ordered], kind="stable")]
         ranks = {int(j): k+1 for k, j in enumerate(ordered)}
@@ -824,24 +942,26 @@ def main() -> None:
                         "score_rank": ranks[j], "score": score[j], "target_weight": weight,
                         "raw_close": bundle.frames["close"].iloc[latest.index, j],
                         "adv_rmb_assumed": latest.adv[j]*1000,
-                        "historical_signal_requires_2026_refresh": True,
+                        "historical_signal_only": True,
                         **{factor: latest.z[j, k] for k, factor in enumerate(FACTORS)}}
                        for j, weight in zip(selected, weights)]
-        save_csv(pd.DataFrame(latest_rows), output / filename)
+        candidates[name] = pd.DataFrame(latest_rows)
+        save_csv(candidates[name], output / filename)
+    log("Checking disjoint stock pools and earlier dates...")
+    save_csv(validation_samples(bundle, signals, cfg), output / "validation_samples.csv")
+    forward_path = cfg["data_dir"] / "forward.npz"
+    forward_info = None
+    if latest.date == pd.Timestamp(AS_OF) and forward_path.exists():
+        forward_info = check_forward(forward_path, candidates, cfg, output)
     checks = unit_checks()
-    test_signal = min(valid_signals, key=lambda s: abs((s.date-pd.Timestamp("2020-12-31")).days))
-    a = independent_causal_signal(bundle, test_signal.index, cfg, False)
-    b = independent_causal_signal(bundle, test_signal.index, cfg, True)
-    assert np.array_equal(a.eligible, test_signal.eligible) and np.array_equal(a.eligible, b.eligible)
-    assert np.allclose(a.z, test_signal.z, equal_nan=True, atol=1e-10)
-    assert np.allclose(a.z, b.z, equal_nan=True, atol=1e-13)
-    spec = runs["research_iv"]["spec"]
-    empty_portfolio = np.zeros(len(bundle.codes), dtype=bool)
-    _, ref_indices, ref_weights = allocation(test_signal, empty_portfolio, spec, cfg)
-    for replay in (a, b):
-        _, indices, weights = allocation(replay, empty_portfolio, spec, cfg)
-        assert np.array_equal(indices, ref_indices)
-        assert np.allclose(weights, ref_weights, rtol=0, atol=1e-12)
+    errors = []
+    for signal in signals:
+        a = independent_causal_signal(bundle, signal.index, cfg)
+        np.testing.assert_array_equal(a.eligible, signal.eligible)
+        np.testing.assert_allclose(a.z, signal.z, equal_nan=True, atol=1e-9)
+        errors.append(float(np.nanmax(abs(a.z - signal.z))))
+    checks.append({"check": "all_signals_reconstructed_from_trailing_data", "passed": True,
+                   "signals": len(signals), "max_factor_error": max(errors)})
     targets = runs["research_iv"]["targets"]
     cap = cfg["inverse_volatility_weight_cap"]
     for _, group in targets.groupby("signal_date"):
@@ -855,9 +975,6 @@ def main() -> None:
             assert np.allclose(products, products[0], rtol=1e-10, atol=1e-14)
     checks.append({"check": "inverse_volatility_causal_window_cap_and_weight_sum",
                    "signal_date_count": int(targets.signal_date.nunique()), "passed": True})
-    checks.append({"check": "future_perturbation_and_independent_trailing_window_signal_invariance",
-                   "date": test_signal.date, "passed": True,
-                   "maximum_standardized_factor_error": float(np.nanmax(abs(a.z-test_signal.z)))})
     closure = float(attrs.closure_error.abs().max())
     assert closure < 1e-12
     checks.append({"check": "all_attribution_rows_close_with_explicit_residual", "passed": True,
@@ -869,10 +986,11 @@ def main() -> None:
     write_json(output / "validation.json", {"checks": checks,
                  "limits": ["Checks test bookkeeping/causal alignment, not economic correctness of source revisions or executable auction fills.",
                             "Attribution residual absorbs model misspecification and different execution/holdings; closure is an accounting identity, not goodness of fit.",
-                            "No 2026 stock history or live trading verification."]})
+                            "Monthly backtests end at the stock sample boundary. Any subsequent fixed-basket check is separate."]})
     fee_rows = []
     daily_fee = (cfg["management_fee_annual"]+cfg["custody_fee_annual"]) / cfg["annual_trading_days"]
-    main_models = ["baseline", "research", "research_iv"]
+    main_models = ["baseline", "research", "research_iv", "research_iv_capacity",
+                   "seven_fixed", "seven_adaptive", "adaptive_risk", "anchor", "iv_breadth", "anchor_breadth", "peer", "peer_breadth"]
     for name in main_models:
         d = runs[name]["daily"]
         fr = (1+d.return_net.to_numpy())*(1-daily_fee)-1
@@ -883,15 +1001,13 @@ def main() -> None:
     save_csv(pd.concat(fee_rows, ignore_index=True), output / "daily_after_product_fees.csv")
     product_metrics = []
     for name, df in zip(main_models, fee_rows):
-        for period, lo, hi in [("full", cfg["backtest_start"], cfg["backtest_end"]),
-                              ("front_2018_2020", cfg["backtest_start"], cfg["development_end"]),
-                              ("historical_holdout_2021_2025", cfg["holdout_start"], cfg["backtest_end"])]:
+        for period, lo, hi in periods(cfg):
             sub = df[df.date.between(lo, hi)]
             product_metrics.append({"strategy": name, "period": period,
                 **performance(sub.return_after_assumed_product_fees.to_numpy(),
                               benchmark_returns.reindex(sub.date).to_numpy(), cfg["annual_trading_days"])})
     save_csv(pd.DataFrame(product_metrics), output / "product_fee_metrics.csv")
-    summary = {"title": cfg["project_title"], "elapsed_seconds": time.time()-started,
+    summary = {"parameters_sha256": parameter_hash, "forward_check": forward_info, "title": cfg["project_title"], "elapsed_seconds": time.time()-started,
                "strategies": len(runs), "trade_date_count": len(runs["research"]["daily"]),
                "signals_count_including_latest_unexecuted": len(signals),
                "minimum_signal_universe": min(int(s.eligible.sum()) for s in signals),
@@ -901,7 +1017,7 @@ def main() -> None:
                "main_terminal_events": {name: len(runs[name]["terminal_events"]) for name in main_models},
                "all_checks_passed": True}
     write_json(output / "run_summary.json", summary)
-    log(json.dumps(clean_json(summary), ensure_ascii=True, indent=2))
+    log(f"Completed {len(runs)} backtests and {len(checks)} internal checks.")
 
 
 if __name__ == "__main__":

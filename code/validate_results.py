@@ -7,11 +7,13 @@ import pandas as pd
 from scipy.stats import norm
 from statsmodels.regression.linear_model import OLS
 
+from robustness import CANDIDATE, CONTROL, audit_execution, paired_evidence
 
-def allocation_liquidity(root: Path) -> None:
+
+def allocation_liquidity(root: Path, params: dict) -> None:
     targets = pd.read_csv(root / "allocation_targets.csv")
     trades = pd.read_csv(root / "executed_trades.csv")
-    scenario_nav, participation = 100_000_000, 0.05
+    scenario_nav, participation = params["initial_capital_rmb"], params["capacity_participation"]
     records = []
     for strategy in ["research", "research_iv"]:
         orders = trades[trades.strategy == strategy].copy()
@@ -45,7 +47,7 @@ def allocation_liquidity(root: Path) -> None:
                    encoding="utf-8-sig")
 
 
-def compare_allocations(root: Path, daily: pd.DataFrame, metrics: pd.DataFrame) -> None:
+def compare_allocations(root: Path, daily: pd.DataFrame, metrics: pd.DataFrame, annual: int) -> None:
     strategies = ["research", "research_iv"]
     returns = daily[daily.strategy.isin(strategies)].pivot(
         index="date", columns="strategy", values="return_net"
@@ -67,10 +69,10 @@ def compare_allocations(root: Path, daily: pd.DataFrame, metrics: pd.DataFrame) 
         for i in range(repetitions):
             starts = rng.integers(0, n - block_days + 1, size=(n + block_days - 1) // block_days)
             sampled = paired[(starts[:, None] + offsets).ravel()[:n]]
-            sharpe = np.sqrt(252) * sampled.mean(axis=0) / sampled.std(axis=0, ddof=1)
+            sharpe = np.sqrt(annual) * sampled.mean(axis=0) / sampled.std(axis=0, ddof=1)
             deltas[i] = sharpe[1] - sharpe[0]
         low, high = np.quantile(deltas, [0.025, 0.975])
-        point = np.sqrt(252) * paired.mean(axis=0) / paired.std(axis=0, ddof=1)
+        point = np.sqrt(annual) * paired.mean(axis=0) / paired.std(axis=0, ddof=1)
         np.testing.assert_allclose(point, [original.sharpe_rf0, candidate.sharpe_rf0], atol=1e-9)
         summaries.append({
             "period": period, "dates": n, "equal_sharpe": point[0], "iv_sharpe": point[1],
@@ -80,45 +82,52 @@ def compare_allocations(root: Path, daily: pd.DataFrame, metrics: pd.DataFrame) 
         })
     pd.DataFrame(summaries).to_csv(root / "allocation_comparison.csv", index=False,
                                    float_format="%.12g", encoding="utf-8-sig")
-    evaluation = "historical_holdout_2021_2025"
-    equal = net.loc[("research", evaluation)]
-    iv = net.loc[("research_iv", evaluation)]
-    gates = {
-        "net_sharpe_improves": bool(iv.sharpe_rf0 > equal.sharpe_rf0),
-        "drawdown_no_deeper": bool(iv.max_drawdown >= equal.max_drawdown),
-        "sharpe_improves_at_30bp": bool(net.loc[("research_iv_cost30bp", evaluation)].sharpe_rf0
-                                        > net.loc[("research_cost30bp", evaluation)].sharpe_rf0),
-    }
-    decision = {"period": evaluation, "criteria": gates,
-                "selected": "research_iv" if all(gates.values()) else "research"}
-    (root / "allocation_decision.json").write_text(json.dumps(decision, indent=2), encoding="utf-8")
+    # 这段历史已经用于比较，只输出配对差异，不在检验区间自动挑选赢家。
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--results", type=Path, default=Path(__file__).resolve().parents[1] / "results")
     root = parser.parse_args().results
+    summary = json.loads((root / "run_summary.json").read_text(encoding="utf-8"))
+    if not summary.get("all_checks_passed"):
+        raise ValueError("Research run incomplete. Start with python run.py")
     daily = pd.read_csv(root / "daily_portfolios.csv", parse_dates=["date"])
     metrics = pd.read_csv(root / "performance_metrics.csv")
     benchmark_path = root / "benchmark_csi300.csv"
     benchmark = pd.read_csv(benchmark_path, parse_dates=["date"]).set_index("date")
+    manifest = json.loads((root / "run_manifest.json").read_text(encoding="utf-8"))
+    if (summary["parameters_sha256"] != manifest["parameters_sha256"]
+            or summary["strategies"] != daily.strategy.nunique()
+            or summary["trade_date_count"] * summary["strategies"] != len(daily)):
+        raise ValueError("Incomplete strategy results or mixed runs")
+    params = manifest["parameters"]
+    annual = params["annual_trading_days"]
+    execution = audit_execution(root, daily, params)
+    paired_evidence(daily, annual, root)
     checks = []
     for strategy, d in daily.groupby("strategy", sort=False):
         d = d.sort_values("date")
-        nav = d.nav_net.to_numpy(); initial = np.r_[1., nav[:-1]]
+        nav = d.nav_net.to_numpy()
+        if d.date.duplicated().any() or not np.isfinite(nav).all() or (nav <= 0).any():
+            raise ValueError(f"Invalid portfolio series for {strategy}")
+        if not pd.DatetimeIndex(d.date).equals(benchmark.index):
+            raise ValueError(f"Benchmark alignment failed for {strategy}")
+        initial = np.r_[1., nav[:-1]]
         r = nav / initial - 1
         err = float(np.max(np.abs(r - d.return_net)))
-        assert err < 1e-9
+        np.testing.assert_allclose(r, d.return_net, rtol=0, atol=1e-9)
         capital_error = float(np.max(np.abs(d.return_gross - d.return_net - d.transaction_cost_fraction_previous_nav)))
-        assert capital_error < 1e-10
+        if not capital_error < 1e-10:
+            raise ArithmeticError(f"Cost reconciliation failed for {strategy}")
         full = metrics[(metrics.strategy == strategy) & (metrics.period == "full") & (metrics.return_type == "net")].iloc[0]
-        cagr = np.expm1(np.log(nav[-1]) * 252 / len(nav))
-        vol = np.std(r, ddof=1) * np.sqrt(252)
+        cagr = np.expm1(np.log(nav[-1]) * annual / len(nav))
+        vol = np.std(r, ddof=1) * np.sqrt(annual)
         peak = np.maximum.accumulate(np.r_[1., nav])[1:]
         dd = nav / peak - 1
-        assert abs(cagr - full.annualized_return) < 1e-9
-        assert abs(vol - full.annualized_volatility) < 1e-9
-        assert abs(dd.min() - full.max_drawdown) < 1e-9
+        np.testing.assert_allclose([cagr, vol, dd.min()],
+                                   [full.annualized_return, full.annualized_volatility, full.max_drawdown],
+                                   atol=1e-9, rtol=0)
         checks.append({"strategy": strategy, "net_return_reconciliation_max_error": err,
                        "daily_cost_identity_max_error": capital_error,
                        "cagr_independent_error": float(abs(cagr - full.annualized_return)), "passed": True})
@@ -128,8 +137,9 @@ def main():
     wide = rows[rows.strategy.isin(["baseline", "research"])].pivot(index="month", columns="strategy", values="return_net")
     diff = wide.research - wide.baseline
     stats = []
-    for period, selection in [("full", diff), ("front_2018_2020", diff[diff.index.year <= 2020]),
-                              ("historical_holdout_2021_2025", diff[diff.index.year >= 2021])]:
+    for row in metrics[(metrics.strategy == "research") & (metrics.return_type == "net")].itertuples():
+        period = row.period
+        selection = diff.loc[pd.Period(row.start, "M"):pd.Period(row.end, "M")]
         fit = OLS(selection.to_numpy(), np.ones((len(selection), 1))).fit(cov_type="HAC", cov_kwds={"maxlags": 3, "use_correction": False})
         mean, se = float(fit.params[0]), float(fit.bse[0]); t = mean / se
         stats.append({"period": period, "months": len(selection), "mean_monthly_research_minus_baseline": mean,
@@ -141,9 +151,10 @@ def main():
 
     methods = ["baseline", "research", "benchmark"]
     if "research_iv" in set(daily.strategy):
-        compare_allocations(root, daily, metrics)
-        allocation_liquidity(root)
-        methods.append("research_iv")
+        compare_allocations(root, daily, metrics, annual)
+        allocation_liquidity(root, params)
+        methods.extend(["research_iv", CONTROL, "seven_fixed", "seven_adaptive",
+                        "adaptive_risk", "anchor", "peer_global", "peer", CANDIDATE])
     risk = []
     for strategy in methods:
         if strategy == "benchmark":
@@ -166,16 +177,21 @@ def main():
                      "intercept_hac5_t": float(fit.tvalues[0]),
                      "maximum_drawdown": float(dd.min()), "drawdown_peak_date": date_label(peak),
                      "drawdown_trough_date": date_label(trough),
-                     "recovery_date": date_label(recovery) if recovery is not None else "not_recovered_by_2025_12_31",
+                     "recovery_date": date_label(recovery) if recovery is not None else "not_recovered_by_sample_end",
                      "trading_observations_peak_to_trough": trough - peak,
                      "qualification": "Market-only descriptive regression, not full factor alpha; CSI300 is a price index."})
     pd.DataFrame(risk).to_csv(root / "risk_episodes_and_beta.csv", index=False, encoding="utf-8-sig", float_format="%.12g")
-    result = {"all_checks_passed": True, "independent_check_count": len(checks), "checks": checks,
+    result = {"all_checks_passed": True, "execution": execution, "independent_check_count": len(checks), "checks": checks,
               "paired_comparisons": stats, "risk_episodes": risk,
               "limits": ["Reconciles exported results; does not certify historical data vintages or actual exchange fills.",
                          "HAC intervals describe this fixed historical comparison; model family and signal choices were not preregistered before the historical data existed."]}
     (root / "independent_validation.json").write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-    print(json.dumps({"checked_strategies": len(checks), "paired_comparison": stats[0], "risk_episodes": risk}, ensure_ascii=False))
+    print(f"Validated {len(checks)} strategies, {execution['timing_rows']} rebalance dates "
+          f"and {execution['constrained_fills']} participation-limited executions.")
+    display = metrics[(metrics.period == "full") & (metrics.return_type == "net")]
+    print(display[display.strategy.isin(["baseline", "research", CONTROL, "peer", CANDIDATE])][
+        ["strategy", "annualized_return", "annualized_volatility", "sharpe_rf0", "max_drawdown"]
+    ].round(4).to_string(index=False))
 
 
 if __name__ == "__main__":

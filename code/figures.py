@@ -14,9 +14,11 @@ from matplotlib.ticker import PercentFormatter
 import numpy as np
 import pandas as pd
 
-NAMES = {"baseline": "价值与市值基准", "research": "四因子研究模型", "benchmark": "沪深300价格指数"}
+NAMES = {"baseline": "价值与市值基准", "research": "四因子等权", "benchmark": "沪深300价格指数",
+         "research_iv_capacity": "四因子限额对照", "peer": "市值分组", "peer_breadth": "市值分组与广度控仓"}
 FACTORS = {"value_bp": "价值 BP", "small_size": "小市值", "momentum_12_1": "中期动量", "low_volatility": "低波动"}
-COLORS = {"baseline": "#54758d", "research": "#bd582e", "benchmark": "#768379"}
+COLORS = {"baseline": "#54758d", "research": "#bd582e", "benchmark": "#768379",
+          "research_iv_capacity": "#634585", "peer": "#257187", "peer_breadth": "#087553"}
 
 
 def configure() -> None:
@@ -58,6 +60,15 @@ def main():
     a = p.parse_args()
     a.output.mkdir(parents=True, exist_ok=True)
     configure()
+    params = json.loads((a.results / "run_manifest.json").read_text(encoding="utf-8"))["parameters"]
+    bps_main = params["one_way_cost_bps"]
+    period_names = {
+        name: f"{params[lo][:4]}–{params[hi][:4]}"
+        for name, lo, hi in [("full", "backtest_start", "backtest_end"),
+                             ("front", "backtest_start", "development_end"),
+                             ("historical_holdout", "holdout_start", "backtest_end")]}
+    front = "front_" + period_names["front"].replace("–", "_")
+    later = "historical_holdout_" + period_names["historical_holdout"].replace("–", "_")
     registry = []
     daily = read(a.results, "daily_portfolios.csv")
     daily["date"] = pd.to_datetime(daily.date)
@@ -68,21 +79,22 @@ def main():
     bm_metrics = read(a.results, "benchmark_metrics.csv").set_index("period")
 
     fig, ax = plt.subplots(figsize=(8.8, 4.8))
-    for key in ["baseline", "research"]:
+    for key in ["baseline", "research", "research_iv_capacity", "peer_breadth"]:
         d = daily[daily.strategy == key]
         ax.plot(d.date, d.nav_net, label=NAMES[key], color=COLORS[key], linewidth=1.7)
     ax.plot(benchmark.date, benchmark.nav, label=NAMES["benchmark"], color=COLORS["benchmark"], linestyle="--", linewidth=1.5)
     ax.set(title="同一执行口径下的累计净值", ylabel="初始资产 = 1")
     ax.set_xlim(daily.date.min(), daily.date.max())
-    ax.legend(loc="upper left")
+    ax.legend(loc="upper left", fontsize=9, ncols=2)
     ax.grid(axis="y", alpha=.16)
     finish(fig, a.output, "01_nav", registry, "累计净值", ["daily_portfolios.csv", "benchmark_csi300.csv"],
-           "股票采用复权收益，沪深300为价格指数；策略净值已扣每边15bp综合交易成本，未扣产品费率。")
+           f"股票采用复权收益，沪深300为价格指数。净值已扣每边{bps_main}bp交易成本，未扣产品费率。")
 
     fig, ax = plt.subplots(figsize=(8.8, 4.4))
     curves = [("baseline", "双因子等权", "#8196a1"),
               ("research", "四因子等权", "#396885"),
-              ("research_iv", "四因子逆波动", "#ab4d29")]
+              ("research_iv_capacity", "四因子限额对照", "#ab4d29"),
+              ("peer_breadth", "市值分组与广度控仓", COLORS["peer_breadth"])]
     for key, label, color in curves:
         d = daily[daily.strategy == key].sort_values("date")
         if d.empty:
@@ -96,7 +108,7 @@ def main():
     pct(ax)
     ax.set(title="各组合距离历史净值高点的跌幅", ylabel="回撤")
     ax.set_xlim(daily.date.min(), daily.date.max())
-    ax.legend(loc="upper center", bbox_to_anchor=(.5, -.13), ncols=4, fontsize=10)
+    ax.legend(loc="upper center", bbox_to_anchor=(.5, -.13), ncols=3, fontsize=9)
     ax.grid(axis="y", alpha=.16)
     finish(fig, a.output, "02_drawdown", registry, "回撤路径", ["daily_portfolios.csv", "benchmark_csi300.csv"])
 
@@ -119,8 +131,8 @@ def main():
     factors = list(FACTORS)
     fig, ax = plt.subplots(figsize=(8.8, 4.6))
     for k, (period, label, color) in enumerate([
-        ("front_2018_2020", "2018–2020前段", "#54758d"),
-        ("historical_holdout_2021_2025", "2021–2025历史留出段", "#bd582e")]):
+        (front, period_names["front"]+"前段", "#54758d"),
+        (later, period_names["historical_holdout"]+"后段", "#bd582e")]):
         vals = ic[ic.period == period].set_index("factor").reindex(factors)
         ax.bar(np.arange(4) + (k - .5) * .32, vals.mean_rank_ic, .32, label=label, color=color)
     ax.set_xticks(np.arange(4), [FACTORS[k] for k in factors]); ax.axhline(0, color="#777777", linewidth=.8)
@@ -183,9 +195,9 @@ def main():
            "截距代表横截面共同收益，不是风险调整alpha。残差吸收未建模风险和执行差异；各期闭合不等于模型解释力强。")
 
     fig, axes = plt.subplots(1, 2, figsize=(9.2, 4.4))
-    bps = [5, 15, 30, 50]
-    for key in ["baseline", "research"]:
-        rows = [full.loc[key if b == 15 else f"{key}_cost{b}bp"] for b in bps]
+    bps = sorted({bps_main, *params["cost_scenarios_bps"]})
+    for key in ["research_iv_capacity", "peer_breadth"]:
+        rows = [full.loc[key if b == bps_main else f"{key}_cost{b}bp"] for b in bps]
         axes[0].plot(bps, [r.annualized_return for r in rows], marker="o", color=COLORS[key], label=NAMES[key])
         axes[1].plot(bps, [r.sharpe_rf0 for r in rows], marker="o", color=COLORS[key])
     axes[0].set(title="年化收益", ylabel="年化收益"); pct(axes[0], decimals=1)
@@ -193,22 +205,22 @@ def main():
     for ax in axes: ax.set_xlabel("每边综合成本，bp"); ax.set_xticks(bps); ax.grid(alpha=.15)
     axes[0].legend()
     finish(fig, a.output, "09_cost_sensitivity", registry, "成本情景检验", ["performance_metrics.csv"],
-           "固定综合费用情景，不代表中国市场历年的真实税费表。")
+           "固定综合费用情景，费率为假设值。")
 
-    selected = {"baseline": "基准", "research": "研究主方案", "research_no_buffer": "无缓冲",
-                "research_no_momentum": "去动量", "research_no_lowvol": "去低波动", "research_n50": "50只", "research_n150": "150只"}
+    selected = {"baseline": "基准", "research_iv_capacity": "限额对照", "peer": "市值分组",
+                "peer_breadth": "广度控仓", "seven_adaptive": "动态调权", "anchor": "残差增强"}
     fig, ax = plt.subplots(figsize=(8.8, 4.8))
     for key, label in selected.items():
         row = full.loc[key]; color = COLORS.get(key, "#8b9b9a")
-        ax.scatter(row.annualized_volatility, row.annualized_return, color=color, s=85 if key == "research" else 45)
-        offset = (0, -24) if key == "research_n150" else (7, 6)
+        ax.scatter(row.annualized_volatility, row.annualized_return, color=color, s=85 if key == "peer_breadth" else 45)
+        offset = (0, -20) if key in ("anchor", "research_iv_capacity") else (7, 6)
         ax.annotate(label, (row.annualized_volatility, row.annualized_return), xytext=offset, textcoords="offset points", fontsize=10)
     pct(ax, decimals=1); pct(ax, axis="x", decimals=1)
     ax.margins(x=.08, y=.12)
-    ax.set(title="预设扩展方案的收益与波动", xlabel="年化波动率", ylabel="年化收益率")
+    ax.set(title="各研究方案的收益与波动", xlabel="年化波动率", ylabel="年化收益率")
     ax.grid(alpha=.14)
-    finish(fig, a.output, "10_prespecified_variants", registry, "预设敏感性比较", ["performance_metrics.csv"],
-           "这些方案在运行前预设，主结论仍以固定100只四因子方案为准。")
+    finish(fig, a.output, "10_prespecified_variants", registry, "研究方案比较", ["performance_metrics.csv"],
+           "研究期间比较过多个方案，各方案的历史表现均为回顾性结果。")
 
     fig, ax = plt.subplots(figsize=(8.8, 4.5))
     rr = reb[reb.strategy == "research"].sort_values("execution_date")
@@ -223,13 +235,15 @@ def main():
     fees = read(a.results, "daily_after_product_fees.csv")
     fees["date"] = pd.to_datetime(fees.date)
     fig, ax = plt.subplots(figsize=(8.8, 4.5))
-    r = daily[daily.strategy == "research"]; rf = fees[fees.strategy == "research"]
+    r = daily[daily.strategy == "peer_breadth"]
+    rf = fees[fees.strategy == "peer_breadth"]
     ax.plot(r.date, r.nav_net, label="交易成本后", color="#bd582e")
     ax.plot(rf.date, rf.nav_after_assumed_product_fees, label="再扣假设产品费率后", color="#54758d", linestyle="--")
     ax.set(title="费率对持有人净值的影响", ylabel="初始资产 = 1"); ax.legend(); ax.grid(axis="y", alpha=.15)
     ax.set_xlim(r.date.min(), r.date.max())
     finish(fig, a.output, "12_product_fees", registry, "产品费率情景", ["daily_portfolios.csv", "daily_after_product_fees.csv"],
-           "假设管理费0.8%/年、托管费0.1%/年，按252交易日等额计提；非真实基金收费承诺。")
+           f"假设管理费{params['management_fee_annual']:.2%}/年、托管费{params['custody_fee_annual']:.2%}/年，"
+           f"按{params['annual_trading_days']}交易日等额计提。")
 
     universe = read(a.results, "universe_by_signal.csv")
     date_col = "signal_date"
@@ -259,16 +273,16 @@ def main():
         for panel in (ax, relative):
             panel.grid(axis="y", alpha=.17)
         finish(fig, a.output, "14_allocation", registry, "四因子持仓权重比较",
-               ["daily_portfolios.csv", "benchmark_csi300.csv"], "每边交易成本15bp，未扣假设产品费。")
+               ["daily_portfolios.csv", "benchmark_csi300.csv"], f"每边交易成本{bps_main}bp，未扣假设产品费。")
 
         intervals = read(a.results, "allocation_comparison.csv").set_index("period").loc[
-            ["full", "front_2018_2020", "historical_holdout_2021_2025"]]
+            ["full", front, later]]
         fig, ax = plt.subplots(figsize=(8.6, 3.2))
         for y, row in enumerate(intervals.itertuples()):
             ax.plot([row.paired_ci_low, row.paired_ci_high], [y, y], linewidth=3, color="#6d8791")
             ax.plot([row.sharpe_difference], [y], "o", color="#ab4d29", markersize=8)
         ax.axvline(0, color="#666666", linestyle="--", linewidth=1)
-        ax.set_yticks([0, 1, 2], ["2018–2025", "2018–2020", "2021–2025"])
+        ax.set_yticks([0, 1, 2], list(period_names.values()))
         ax.set_ylim(2.6, -.6)
         ax.set(title="逆波动相对等权的年化夏普比率差", xlabel="点为历史估计，横线为配对区块抽样的95%区间")
         ax.grid(axis="x", alpha=.15)

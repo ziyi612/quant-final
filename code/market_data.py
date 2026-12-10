@@ -1,0 +1,170 @@
+"""课程宽表与精简的离线输入。运行回测无需原始目录或联网。
+
+用原始数据重建快照
+    python code/market_data.py source_csv_dir data/market.npz
+原始金额单位为千元，总市值单位为万元。日行情保留原精度，估值只在月末读取。
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+
+DAILY = ("close", "adj_factor", "amount", "is_st", "vol")
+MONTHLY = ("pb", "total_mv", "pe_ttm")
+
+
+@dataclass
+class Bundle:
+    frames: dict[str, pd.DataFrame]
+    dates: pd.DatetimeIndex
+    codes: np.ndarray
+    adjusted: pd.DataFrame
+    marks: np.ndarray
+    ipo: np.ndarray
+    out: np.ndarray
+    names: dict[str, str]
+    benchmark: pd.Series
+    manifest: list[dict]
+
+
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def describe(path: Path) -> dict:
+    return {"path": path.name, "bytes": path.stat().st_size, "sha256": sha256(path)}
+
+
+def month_ends(dates: pd.DatetimeIndex) -> np.ndarray:
+    return np.flatnonzero(~dates.to_period("M").duplicated(keep="last"))
+
+
+def read_benchmark(path: Path, dates: pd.DatetimeIndex) -> np.ndarray:
+    b = pd.read_csv(path, dtype={"code": str})
+    if "code" in b and not b.code.isin(["sh.000300", "000300.SH", "000300"]).all():
+        raise ValueError("Expected the CSI 300 price index")
+    s = pd.Series(b.close.to_numpy(dtype=float), index=pd.to_datetime(b.date))
+    if s.index.has_duplicates or not s.index.is_monotonic_increasing:
+        raise ValueError("Duplicate or unordered benchmark dates")
+    window = s.loc[dates[0]:dates[-1]]
+    if not window.index.equals(dates):
+        raise ValueError("Stock and benchmark trading calendars differ")
+    return window.to_numpy()
+
+
+def read_csv_inputs(root: Path, benchmark: Path | None = None,
+                    pe: Path | None = None) -> tuple[dict, list]:
+    fields, manifest = {}, []
+    for name in DAILY + MONTHLY:
+        path = pe if name == "pe_ttm" and pe is not None else root / f"{name}_sh.csv"
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            header = next(csv.reader(stream))
+        if len(set(header)) != len(header):
+            raise ValueError(f"Duplicate CSV column in {path.name}")
+        x = pd.read_csv(path, index_col=0, parse_dates=True)
+        if name == "close":
+            dates, codes = x.index, x.columns
+            if not isinstance(dates, pd.DatetimeIndex) or dates.has_duplicates or not dates.is_monotonic_increasing:
+                raise ValueError("Invalid daily calendar")
+            ends = month_ends(dates)
+        elif not x.index.equals(dates) or not x.columns.equals(codes):
+            raise ValueError(f"Misaligned dates or codes in {path.name}")
+        v = x.to_numpy(dtype=float)
+        if np.isinf(v).any():
+            raise ValueError(f"Nonfinite data in {path.name}")
+        if name == "vol":
+            # The only volume test is strictly positive volume.
+            v = v > 0
+        elif name == "is_st":
+            if not np.isin(v[np.isfinite(v)], [0, 1]).all():
+                raise ValueError("Invalid ST indicators")
+            v = np.where(np.isnan(v), -1, v).astype(np.int8)
+        elif name in MONTHLY:
+            v = v[ends]
+        fields[name] = v.T.copy()
+        manifest.append(describe(path))
+    meta_path = root / "sse_stock_basic.csv"
+    meta = pd.read_csv(meta_path, dtype={"code": str})
+    meta.index = meta.code.str.removeprefix("sh.") + ".SH"
+    if meta.index.has_duplicates or not codes.isin(meta.index).all():
+        raise ValueError("Missing or duplicate security metadata")
+    meta = meta.loc[codes]
+    end = pd.to_datetime(meta.outDate, errors="raise")
+    benchmark = benchmark or root / "csi300_daily.csv"
+    fields.update(dates=dates.to_numpy(dtype="datetime64[D]"), codes=codes.to_numpy(dtype=str),
+                  names=meta.code_name.fillna("").to_numpy(dtype=str),
+                  ipo=pd.to_datetime(meta.ipoDate).to_numpy(dtype="datetime64[D]"),
+                  out=end.where(end <= dates[-1]).to_numpy(dtype="datetime64[D]"),
+                  benchmark=read_benchmark(benchmark, dates))
+    return fields, manifest + [describe(meta_path), describe(benchmark)]
+
+
+def load_bundle(cfg: dict) -> Bundle:
+    root = Path(cfg["data_dir"])
+    path = root / "market.npz"
+    benchmark = cfg.get("benchmark_path")
+    if path.is_file():
+        with np.load(path, allow_pickle=False) as data:
+            arrays = dict(data)
+        manifest = [describe(path)]
+    else:
+        arrays, manifest = read_csv_inputs(root, benchmark)
+    calendar = pd.DatetimeIndex(arrays["dates"], name="date")
+    codes = arrays["codes"]
+    if (calendar.empty or calendar.hasnans or calendar.has_duplicates or not calendar.is_monotonic_increasing
+            or len(np.unique(codes)) != len(codes)):
+        raise ValueError("Invalid trading dates or duplicate securities")
+    if any(arrays[k].shape != codes.shape for k in ("ipo", "out", "names")) or np.isnat(arrays["ipo"]).any():
+        raise ValueError("Invalid metadata")
+    selection = calendar.slice_indexer(cfg["warmup_start"], cfg["backtest_end"])
+    dates = calendar[selection]
+    if len(dates) == 0 or dates[-1].to_period("M") != pd.Period(cfg["backtest_end"], "M"):
+        raise ValueError("Requested backtest is outside the stock sample")
+    ends = month_ends(calendar)
+    if dates[-1] not in calendar[ends]:
+        raise ValueError("End the sample on a complete calendar month")
+    frames = {}
+    for name in DAILY + MONTHLY:
+        index = calendar[ends] if name in MONTHLY else calendar
+        values = arrays.pop(name).T
+        if values.shape != (len(index), len(codes)) or np.isinf(values).any():
+            raise ValueError(f"Invalid dimensions or values for {name}")
+        f = pd.DataFrame(values, index=index, columns=codes)
+        if name == "is_st":
+            f = f.mask(f < 0)
+        frames[name] = f.reindex(dates) if name in MONTHLY else f.iloc[selection]
+    close, factor = frames["close"], frames["adj_factor"]
+    adjusted = (close * factor).where(close.gt(0) & factor.gt(0)).ffill()
+    marks = adjusted.fillna(0.0).to_numpy()
+    if benchmark is not None and path.is_file():
+        values = read_benchmark(benchmark, dates)
+        manifest.append(describe(benchmark))
+    else:
+        values = arrays["benchmark"][selection]
+    if not np.isfinite(values).all() or (values <= 0).any():
+        raise ValueError("Invalid benchmark close")
+    bm = pd.Series(values, index=dates, name="benchmark_close")
+    return Bundle(frames, dates, codes, adjusted, marks, arrays["ipo"], arrays["out"],
+                  dict(zip(codes, arrays["names"])), bm, manifest)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("destination", type=Path)
+    parser.add_argument("--pe", type=Path)
+    args = parser.parse_args()
+    inputs, _ = read_csv_inputs(args.source, pe=args.pe)
+    np.savez_compressed(args.destination, **inputs)
+    print(describe(args.destination))
