@@ -52,7 +52,14 @@ history_coverage.csv 每月列出可用股票数，数量不足时保留原单�
 和 history_uncertainty.csv 只使用 archive。history_events.csv 记录日初持仓绝对涨跌达到 50%
 以及末次报价后归零的事件。history_stress.csv 固定原来每日的日初权重，分别去掉上述大涨的
 贡献或按末价收回退出票，只改变当日收益并复利。该表仅用于归因，未重新模拟买卖。
-历史比较已用于研究，不能据此保证未来表现。
+risk_comparison.csv 是看到早期回撤后追加的防御性实验，所有时期都参与过研究。original 为原组合，
+volatility 以 63 和 252 日历史波动率中较大值控制仓位。split 分别计算同向涨跌的风险上界。
+inventory 先为受成交额度限制的旧仓留出预算。recheck 在收到首日卖款后再核对补买额度。
+risk_rebalances.csv 中 planned_weight 是按卖出上限保留旧仓、尚未按可用现金缩量的仓位需求，
+可能超过 100%。realized_weight 是实际成交后的股票仓位，realized_bound 用成交后持仓和原信号
+窗口估计风险。18% 是事前预算，成交后可能超出，详见 over_budget_after_fills。
+risk_matched.csv 按全期波动率将同一对照中的较高风险组合与现金混合，便于比较同样风险下的表现。
+该表是事后分析，假设现金收益为零，未追加调仓费用。历史表现不能保证未来收益。
 """
 import argparse
 import json
@@ -137,6 +144,7 @@ def main() -> None:
         subprocess.run([*python, code / "liquidation.py", "check", output, data], check=True)
     if summary.get("history_input"):
         subprocess.run([*python, code / "history.py", "check", output, data / "history.npz", "--defer-audit"], check=True)
+        subprocess.run([*python, code / "risk.py", output, data], check=True)
     subprocess.run([*python, code / "validate_results.py", "--results", output, "--data-dir", data], check=True)
     if args.with_figures:
         subprocess.run([*python, code / "figures.py", "--results", output,

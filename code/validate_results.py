@@ -167,10 +167,12 @@ def main():
     if summary.get("exit_input"):
         from liquidation import audit as audit_exits
         exits = audit_exits(root, summary["exit_input"], params)
-    history = None
+    history = budget_check = None
     if summary.get("history_input"):
         from history import audit as audit_history
         history = audit_history(root, summary["history_input"], params, args.data_dir / "history.npz")
+        from risk import audit as audit_budget
+        budget_check = audit_budget(root, params, manifest["source_sha256"]["risk.py"])
     attribution = None
     if settlement:
         from attribution import audit as audit_attribution
@@ -254,7 +256,7 @@ def main():
     pd.DataFrame(risk).to_csv(root / "risk_episodes_and_beta.csv", index=False, encoding="utf-8-sig", float_format="%.12g")
     result = {"all_checks_passed": True, "execution": execution, "rotation": rotation,
               "transfer": transfer, "settlement": settlement, "followup": followup, "overview": overview, "impact": impact,
-              "history": history, "exits": exits, "attribution": attribution, "independent_check_count": len(checks), "checks": checks,
+              "risk_budget": budget_check, "history": history, "exits": exits, "attribution": attribution, "independent_check_count": len(checks), "checks": checks,
               "paired_comparisons": stats, "risk_episodes": risk,
               "limits": ["Reconciles exported results; does not certify historical data vintages or actual exchange fills.",
                          "HAC intervals describe this fixed historical comparison; model family and signal choices were not preregistered before the historical data existed."]}
@@ -306,6 +308,9 @@ def main():
     if history:
         print(f"Checked {history['paths']} historical paths, {history['rebalances']} rebalances. "
               "See history_comparison.csv for pre-2015 data and the warm-up overlap.")
+    if budget_check:
+        print(f"Reconciled {budget_check['paths']} risk paths, including {budget_check['reference_paths']} "
+              "original paths. Compare risk_comparison.csv and risk_matched.csv.")
     if exits:
         sensitivity = pd.read_csv(root/"exit_comparison.csv")
         rows = sensitivity[sensitivity.strategy.eq(CANDIDATE) & sensitivity["sample"].eq("carry")]

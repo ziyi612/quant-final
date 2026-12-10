@@ -136,7 +136,7 @@ def match_buy(order, price, can_buy, fee):
     return filled, spent
 
 
-def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, opening_positions=None):
+def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, opening_positions=None, target_rule=None):
     """首日收盘只能用原现金买入。余单在次日开盘或收盘结算，两个交易日共用一次限额。"""
     import research as r
     from adaptive import trade_limits
@@ -170,6 +170,8 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
             limits = trade_limits(signal.adv, spec["initial_capital"], cfg["capacity_participation"])
             target = np.zeros_like(units)
             target[selected] = weights
+            if target_rule is not None:
+                target = target_rule(signal, b.marks[:i], units, cash, target, limits, upper)
             orders = plan(units, cash, b.marks[i-1], target, limits, upper)
             exposed = (orders.buy > 0) | (orders.sell > 0)
             impact = (Impact.build(np.where(exposed, signal.volatility, 0.), limits, cfg["capacity_participation"], coefficient)
@@ -199,6 +201,8 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
             notional1 = paid1+proceeds
             remaining = np.maximum(orders.buy-accepted, 0.)
             second_buy = reserve_buy(remaining, mark*upper, cash, limits-notional1, fee, impact)
+            if target_rule is not None:
+                second_buy = target_rule.after_close(units, mark, cash, second_buy, fee)
         elif i-1 in schedule:
             relative, flags = prices[date]
             if flags is None:
