@@ -35,13 +35,19 @@ def pack(bars: Path, financial: Path, market: Path, destination: Path):
     """以全期间出现过的代码并集建表，验证每只股票的首末记录之间没有中断。"""
     with np.load(market, allow_pickle=False) as src:
         dates = pd.DatetimeIndex(src["dates"])
+    arrays = extract_arrays(bars, financial, dates)
+    np.savez_compressed(destination, **arrays)
+
+
+def extract_arrays(bars, financial, dates, symbols=None):
     lower, upper = (dates[k].strftime("%Y-%m-%d") for k in (0, -1))
     signal, execution = period_indices(dates)
     calendar = {d.strftime("%Y-%m-%d"): i for i, d in enumerate(dates)}
     with closing(readonly(bars)) as db, closing(readonly(financial)) as fin:
-        symbols = [row[0] for row in db.execute(
-            "SELECT DISTINCT code FROM daily_bars WHERE code>='sz.000000' AND code<'sz.004000' "
-            "AND adjustflag='3' AND date BETWEEN ? AND ? ORDER BY code", (lower, upper))]
+        if symbols is None:
+            symbols = [row[0] for row in db.execute(
+                "SELECT DISTINCT code FROM daily_bars WHERE code>='sz.000000' AND code<'sz.004000' "
+                "AND adjustflag='3' AND date BETWEEN ? AND ? ORDER BY code", (lower, upper))]
         n, m = len(dates), len(symbols)
         if not m:
             raise ValueError("Empty stock panel")
@@ -56,6 +62,8 @@ def pack(bars: Path, financial: Path, market: Path, destination: Path):
                  "FROM daily_bars WHERE code=? AND adjustflag='3' AND date BETWEEN ? AND ? ORDER BY date")
         for j, code in enumerate(symbols):
             rows = db.execute(query, (code, lower, upper)).fetchall()
+            if not rows:
+                raise ValueError(f"No observations for {code}")
             idx = np.fromiter((calendar[row[0]] for row in rows), int)
             first[j], last[j] = idx[0], idx[-1]
             if (np.diff(idx) != 1).any():
@@ -96,10 +104,10 @@ def pack(bars: Path, financial: Path, market: Path, destination: Path):
                 if cap:
                     mv[j, k] = cap[2]*close[i]/10000
                     known[j, k] = max(np.datetime64(cap[0]), np.datetime64(cap[1])+np.timedelta64(1, "D"))
-    np.savez_compressed(destination, codes=np.array([code[3:]+".SZ" for code in symbols]),
-                        dates=dates.to_numpy("datetime64[D]"), first=first, last=last, status=status,
-                        returns_e8=change, adv20=adv, pb=pb, pe_ttm=pe, total_mv=mv,
-                        capital_available=known, opening=opening)
+    return dict(codes=np.array([code[3:]+".SZ" for code in symbols]),
+                dates=dates.to_numpy("datetime64[D]"), first=first, last=last, status=status,
+                returns_e8=change, adv20=adv, pb=pb, pe_ttm=pe, total_mv=mv,
+                capital_available=known, opening=opening)
 
 
 def load_panel(path: Path, market: Path):
@@ -107,6 +115,10 @@ def load_panel(path: Path, market: Path):
         calendar, index = src["dates"], src["benchmark"]
     with np.load(path, allow_pickle=False) as data:
         x = dict(data)
+    return from_arrays(x, calendar, index, path)
+
+
+def from_arrays(x, calendar, index, path):
     codes = x["codes"]
     dates = pd.DatetimeIndex(calendar, name="date")
     signals, executions = period_indices(dates)

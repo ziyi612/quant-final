@@ -85,6 +85,47 @@ def compare_allocations(root: Path, daily: pd.DataFrame, metrics: pd.DataFrame, 
     # 这段历史已经用于比较，只输出配对差异，不在检验区间自动挑选赢家。
 
 
+def study_overview(root: Path, params: dict):
+    """把两地、两种起点的同口径结果汇总。保留未通过时间外检验的情景。"""
+    history = pd.read_csv(root/"settlement_comparison.csv")
+    follow = pd.read_csv(root/"followup_comparison.csv")
+    new = follow[follow.coverage.eq("as_observed") & follow["sample"].isin(("cash", "carry"))].copy()
+    new["market"] = "sz"
+    full = pd.concat([history, new], ignore_index=True)
+    selected = full[full.execution.eq("next_open") & full.cost_bps.eq(params["one_way_cost_bps"])]
+    rows = []
+    measures = ["total_return", "total_return_after_product_fees", "annualized_return",
+                "annualized_after_product_fees", "sharpe_rf0", "max_drawdown", "mean_turnover"]
+    for (market, sample), frame in selected.groupby(["market", "sample"]):
+        strategies = frame.set_index("strategy")
+        if (set(strategies.index) != {CONTROL, "iv_breadth", "peer", CANDIDATE}
+                or not strategies.index.is_unique or frame.benchmark_total_return.nunique() != 1
+                or any(frame[k].nunique() != 1 for k in ("start", "end", "observations"))):
+            raise ValueError("Unmatched overview sample")
+        candidate, control = strategies.loc[CANDIDATE], strategies.loc[CONTROL]
+        short = sample in ("carry", "cash")
+        field = "total_return" if short else "annualized_return"
+        benchmark = "benchmark_total_return" if short else "benchmark_annualized_return"
+        row = {"market": market, "sample": sample, "start": candidate.start, "end": candidate.end,
+               "observations": candidate.observations, "execution": candidate.execution,
+               "one_way_cost_bps": candidate.cost_bps, "measure": field, "candidate": CANDIDATE,
+               "control": CONTROL, "candidate_net": candidate[field], "control_net": control[field],
+               "csi300_price": candidate[benchmark], "minus_control": candidate[field]-control[field],
+               "minus_index": candidate[field]-candidate[benchmark]}
+        for label, values in (("candidate", candidate), ("control", control)):
+            row.update({label+"_"+k: values[k] for k in measures})
+        if short and any(pd.notna(row["candidate_"+k]) for k in ("annualized_return", "sharpe_rf0")):
+            raise ValueError("Unexpected annualized short-period metric")
+        rows.append(row)
+    if len(rows) != 8:
+        raise ValueError("Expected two markets by four periods")
+    results = pd.DataFrame(rows)
+    results["sample"] = pd.Categorical(results["sample"], ["earlier", "course", "carry", "cash"], ordered=True)
+    results.sort_values(["sample", "market"]).to_csv(root/"study_overview.csv", index=False,
+                                                      encoding="utf-8-sig", float_format="%.12g")
+    return {"rows": len(results), "execution": "next_open", "candidate": CANDIDATE, "control": CONTROL}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--results", type=Path, default=Path(__file__).resolve().parents[1] / "results")
@@ -109,6 +150,11 @@ def main():
     transfer = (audit_transfer(root, summary["transfer_input"], params) if summary.get("transfer_input") else None)
     settlement = (audit_settlement(root, summary["settlement_input"], params)
                   if summary.get("settlement_input") else None)
+    followup = None
+    if summary.get("followup_input"):
+        from followup import audit
+        followup = audit(root, summary["followup_input"], params)
+    overview = study_overview(root, params) if followup else None
     paired_evidence(daily, annual, root)
     checks = []
     for strategy, d in daily.groupby("strategy", sort=False):
@@ -187,7 +233,8 @@ def main():
                      "qualification": "Market-only descriptive regression, not full factor alpha; CSI300 is a price index."})
     pd.DataFrame(risk).to_csv(root / "risk_episodes_and_beta.csv", index=False, encoding="utf-8-sig", float_format="%.12g")
     result = {"all_checks_passed": True, "execution": execution, "rotation": rotation,
-              "transfer": transfer, "settlement": settlement, "independent_check_count": len(checks), "checks": checks,
+              "transfer": transfer, "settlement": settlement, "followup": followup, "overview": overview,
+              "independent_check_count": len(checks), "checks": checks,
               "paired_comparisons": stats, "risk_episodes": risk,
               "limits": ["Reconciles exported results; does not certify historical data vintages or actual exchange fills.",
                          "HAC intervals describe this fixed historical comparison; model family and signal choices were not preregistered before the historical data existed."]}
@@ -223,6 +270,16 @@ def main():
         print(selected[["market", "sample", "strategy", "total_return", "annualized_return",
                         "annualized_after_product_fees", "max_drawdown", "benchmark_total_return"]]
               .round(4).to_string(index=False, na_rep="--"))
+
+    if followup:
+        later = pd.read_csv(root/"followup_comparison.csv")
+        chosen = later[later.coverage.eq("as_observed") & later.cost_bps.eq(15)
+                       & later.execution.eq("next_open") & later["sample"].isin(["cash", "carry"])
+                       & later.strategy.isin([CONTROL, CANDIDATE])]
+        print(f"Shenzhen follow-up through {followup['last_date']}, {followup['sessions']} sessions.")
+        print(chosen[["sample", "strategy", "total_return", "benchmark_total_return", "max_drawdown"]]
+              .round(4).to_string(index=False))
+        print("See study_overview.csv for matched net returns in both markets.")
 
 
 if __name__ == "__main__":

@@ -1025,7 +1025,9 @@ def main() -> None:
                       and transfer_path.exists() and (cfg["data_dir"] / "market.npz").exists() else None)
     auctions = cfg["data_dir"] / "auctions.npz"
     settlement_input = describe(auctions) if transfer_input is not None and auctions.is_file() else None
-    summary = {"replication_expected": replication_expected, "transfer_input": transfer_input,
+    supplement = cfg["data_dir"] / "followup.npz"
+    followup_input = describe(supplement) if settlement_input is not None and supplement.is_file() else None
+    summary = {"followup_input": followup_input, "replication_expected": replication_expected, "transfer_input": transfer_input,
                "settlement_input": settlement_input,
                "parameters_sha256": parameter_hash, "forward_check": forward_info, "title": cfg["project_title"], "elapsed_seconds": time.time()-started,
                "strategies": len(runs), "trade_date_count": len(runs["research"]["daily"]),

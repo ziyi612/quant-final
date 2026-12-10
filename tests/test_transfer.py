@@ -71,6 +71,41 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(recovery.holdings.iloc[1], 0)
         self.assertGreater(zero.ended_value.iloc[1], 0.)
 
+    def test_future_extension_preserves_all_historical_signals(self):
+        from followup import CLUSTER, END, extend
+        extended, adv, prices = extend(ROOT/"data")
+        boundary = len(self.b.dates)
+        self.assertEqual(extended.dates[-1], pd.Timestamp(END))
+        self.assertEqual(len(extended.dates)-boundary, 97)
+        self.assertEqual(np.sum(extended.ipo == np.datetime64(CLUSTER)), 19)
+        np.testing.assert_array_equal(extended.marks[:boundary], self.b.marks)
+        np.testing.assert_array_equal(extended.codes, self.b.codes)
+        signals = [s for s in r.build_signals(extended, dict(self.cfg, backtest_end=END), adv20=adv)
+                   if s.execute_index is not None]
+        self.assertEqual(len(signals), len(self.signals)+6)
+        for original, linked in zip(self.signals, signals):
+            self.assertEqual(original.date, linked.date)
+            np.testing.assert_array_equal(original.eligible, linked.eligible)
+            np.testing.assert_allclose(original.raw, linked.raw, equal_nan=True, atol=1e-12)
+            np.testing.assert_allclose(original.adv, linked.adv, equal_nan=True, atol=1e-12)
+        self.assertEqual(signals[-6].date, pd.Timestamp("2025-12-31"))
+        self.assertEqual(signals[-1].date, pd.Timestamp("2026-05-29"))
+        for s in signals[-6:]:
+            day = extended.dates[s.execute_index+1]
+            self.assertIn(day, prices)
+            quotes, flags = prices[day]
+            np.testing.assert_array_equal(np.isfinite(quotes), flags > 0)
+
+    def test_followup_does_not_force_exit_at_data_boundary(self):
+        from followup import extend
+        extended, _, _ = extend(ROOT/"data")
+        previous = ~np.isnat(self.b.out)
+        np.testing.assert_array_equal(self.b.out[previous], extended.out[previous])
+        added = ~previous & ~np.isnat(extended.out)
+        self.assertEqual(int(added.sum()), 1)
+        self.assertEqual(int(np.isnat(extended.out).sum()), 1489)
+        self.assertLess(extended.out[added][0], extended.dates[-1].to_datetime64())
+
 
 if __name__ == "__main__":
     unittest.main()

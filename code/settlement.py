@@ -20,6 +20,22 @@ from robustness import CANDIDATE, CONTROL
 STYLES = (CONTROL, "iv_breadth", "peer", CANDIDATE)
 
 
+def get_openings(db, exchange, codes, second):
+    days = {d.strftime("%Y-%m-%d"): i for i, d in enumerate(second)}
+    query = ("SELECT date,open,preclose,tradestatus,volume,isST FROM daily_bars "
+             "WHERE code=? AND adjustflag='3' AND date IN (" + ",".join("?" for _ in days) + ")")
+    relative = np.full((len(days), len(codes)), np.nan)
+    status = np.zeros(relative.shape, dtype=np.uint8)
+    for j, code in enumerate(codes):
+        symbol = exchange+"."+code[:6]
+        for d, op, prior, traded, volume, st in db.execute(query, (symbol, *days)):
+            if traded == 1 and (volume or 0) > 0 and (op or 0) > 0 and (prior or 0) > 0:
+                relative[days[d], j] = op/prior
+                if exchange == "sz":
+                    status[days[d], j] = 1 + 2*st
+    return relative, status
+
+
 def pack(bars: Path, data: Path, destination: Path):
     panels = {}
     with closing(readonly(bars)) as db:
@@ -32,18 +48,7 @@ def pack(bars: Path, data: Path, destination: Path):
                     dates = dates.append(pd.DatetimeIndex(x["dates"]))
             first = np.flatnonzero(~dates.to_period("M").duplicated())
             second = dates[first[dates[first] >= "2016-02-01"] + 1]
-            days = {d.strftime("%Y-%m-%d"): i for i, d in enumerate(second)}
-            query = ("SELECT date,open,preclose,tradestatus,volume,isST FROM daily_bars "
-                     "WHERE code=? AND adjustflag='3' AND date IN (" + ",".join("?" for _ in days) + ")")
-            relative = np.full((len(days), len(codes)), np.nan)
-            status = np.zeros(relative.shape, dtype=np.uint8)
-            for j, code in enumerate(codes):
-                symbol = exchange+"."+code[:6]
-                for d, op, prior, traded, volume, st in db.execute(query, (symbol, *days)):
-                    if traded == 1 and (volume or 0) > 0 and (op or 0) > 0 and (prior or 0) > 0:
-                        relative[days[d], j] = op/prior
-                        if exchange == "sz":
-                            status[days[d], j] = 1 + 2*st
+            relative, status = get_openings(db, exchange, codes, second)
             panels[exchange+"_dates"] = second.to_numpy("datetime64[D]")
             panels[exchange+"_codes"] = codes
             panels[exchange+"_relative"] = relative
