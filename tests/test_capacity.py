@@ -189,5 +189,46 @@ class ImpactAccountingTests(unittest.TestCase):
         np.testing.assert_allclose(weight, np.array([.01, .001, .001/3])/1.1)
 
 
+class CohortTests(unittest.TestCase):
+    def test_launch_pairs_must_start_with_the_same_capital_and_dates(self):
+        from cohorts import compare
+        item = dict(market="sh", capital_rmb=1e8, cost_bps=15, year=2018, observations=729,
+                    rebalances=36, starting_assets_rmb=1e8, start="2018-01-02", end="2020-12-31",
+                    annualized_return=.1, sharpe_rf0=.6, max_drawdown=-.25, annualized_volatility=.2,
+                    mean_abs_gap=.08, mean_turnover=.1, mean_stock_weight=.7)
+        base = dict(item, policy="original")
+        new = dict(item, policy="reserve", mean_abs_gap=.02, max_drawdown=-.2)
+        pairs = compare(pd.DataFrame([new, base]))
+        self.assertAlmostEqual(pairs.max_drawdown_change.iat[0], .05)
+        self.assertAlmostEqual(pairs.mean_abs_gap_change.iat[0], -.06)
+        for bad in (dict(new, rebalances=35), dict(new, starting_assets_rmb=1e9),
+                    dict(new, start="2018-02-01"), dict(new, year=2019)):
+            with self.assertRaises(ValueError):
+                compare(pd.DataFrame([base, bad]))
+
+    def test_post_crisis_subset_uses_launch_year_and_preserves_ties(self):
+        from cohorts import summarize_pairs
+        row = dict(market="sz", capital_rmb=1e8, cost_bps=15, mean_abs_gap_change=-.02,
+                   max_drawdown_change=.01, annualized_return_change=0., sharpe_rf0_change=0.)
+        table = pd.DataFrame([dict(row, year=2008, annualized_return_change=.2),
+                              dict(row, year=2009), dict(row, year=2010, annualized_return_change=-.1)])
+        a, b = summarize_pairs(table).to_dict("records")
+        self.assertEqual((a["pairs"], a["return_higher"], a["return_lower"]), (3, 1, 1))
+        self.assertEqual((b["pairs"], b["return_higher"], b["return_lower"]), (2, 0, 1))
+        self.assertAlmostEqual(b["median_return_change"], -.05)
+
+    def test_omissions_drop_only_returns_and_recompute_the_exponent(self):
+        from cohorts import omit_year
+        days = pd.to_datetime(["2008-01-02", "2008-03-31", "2009-01-05"])
+        a, b = pd.Series([-.5, .1, .1], index=days), pd.Series([-.1, .1, .0], index=days)
+        all_days, left, right = omit_year(a, b, 2)
+        self.assertAlmostEqual(all_days["original"], (.5*1.1*1.1)**(2/3)-1)
+        self.assertEqual(left["omitted"], "2008")
+        self.assertAlmostEqual(left["difference"], 1.-1.1**2)
+        self.assertAlmostEqual(right["reserve"], -.01)
+        with self.assertRaises(ValueError):
+            omit_year(a, b.iloc[1:], 2)
+
+
 if __name__ == "__main__":
     unittest.main()
