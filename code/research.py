@@ -1023,7 +1023,10 @@ def main() -> None:
     transfer_path = cfg["data_dir"] / "transfer.npz"
     transfer_input = (describe(transfer_path) if replication_expected and args.config is None
                       and transfer_path.exists() and (cfg["data_dir"] / "market.npz").exists() else None)
+    auctions = cfg["data_dir"] / "auctions.npz"
+    settlement_input = describe(auctions) if transfer_input is not None and auctions.is_file() else None
     summary = {"replication_expected": replication_expected, "transfer_input": transfer_input,
+               "settlement_input": settlement_input,
                "parameters_sha256": parameter_hash, "forward_check": forward_info, "title": cfg["project_title"], "elapsed_seconds": time.time()-started,
                "strategies": len(runs), "trade_date_count": len(runs["research"]["daily"]),
                "signals_count_including_latest_unexecuted": len(signals),

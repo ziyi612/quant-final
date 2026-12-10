@@ -19,7 +19,9 @@ course 为 2018 至 2025 年，earlier 为 2016 年 2 月至 2017 年底。carry
 cash 于首个交易日收盘重新建仓。两者都在 2026 年 6 月 4 日截止，只报告区间回报。
 close_target 用成交收盘价定金额，signal_units 用前一日份额并允许结算时缩量，staged 先在开盘
 卖出再按可用资金下收盘买单。默认还以同样的规则检验深市主板，见 transfer_comparison.csv。
-transfer_uncertainty.csv 按相同交易日同步抽样。两地经历相同的市场周期，不能把样本期加倍。
+settlement_comparison.csv 另列现金到账后再下单的两日成交检验，next_open 在第二个交易日开盘补买，
+next_close 在收盘补买。settlement_decomposition.csv 以四组对照分解选股和仓位的收益差异。
+settlement_uncertainty.csv 和 transfer_uncertainty.csv 对沪深同一时段同步抽样，保留共同市场波动。
 历史比较已用于研究，不能据此保证未来表现。
 """
 import argparse
@@ -44,7 +46,7 @@ def main() -> None:
     python = [sys.executable, "-B"]
     data = args.data_dir or project / "data"
     if args.config is None and args.data_dir is None and not args.legacy_limits:
-        for name in ("market.npz", "forward.npz", "transfer.npz"):
+        for name in ("market.npz", "forward.npz", "transfer.npz", "auctions.npz"):
             if not (data / name).is_file():
                 raise FileNotFoundError(f"Missing input in the default study: {name}")
     research = [*python, code / "research.py", "--output-dir", output]
@@ -63,6 +65,9 @@ def main() -> None:
     if summary.get("transfer_input"):
         subprocess.run([*python, code / "transfer.py", "check", output, data / "transfer.npz",
                         data / "market.npz"], check=True)
+    if summary.get("settlement_input"):
+        subprocess.run([*python, code / "settlement.py", "check", output, data,
+                        data / "auctions.npz"], check=True)
     subprocess.run([*python, code / "validate_results.py", "--results", output], check=True)
     if args.with_figures:
         subprocess.run([*python, code / "figures.py", "--results", output,

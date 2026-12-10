@@ -374,7 +374,7 @@ def audit_transfer(root: Path, expected_input: dict, params: dict) -> dict:
             "max_return_error": max(errors), "passed": True}
 
 
-def transfer_evidence(root, shanghai, shenzhen, annual):
+def transfer_evidence(root, shanghai, shenzhen, annual, prefix="transfer"):
     """每次对两地同时抽取同一段交易日，保留市场共同波动，不重复计算样本数。"""
     rows, by_year = [], []
     for sample in ("earlier", "course"):
@@ -415,5 +415,98 @@ def transfer_evidence(root, shanghai, shenzhen, annual):
                              "control": CONTROL, "observations": n, "replicates": len(values),
                              "block_days": block, "daily_active_correlation": corr,
                              "sharpe_difference": point, "low_95": low, "high_95": high})
-    pd.DataFrame(rows).to_csv(root / "transfer_uncertainty.csv", index=False, float_format="%.12g")
-    pd.DataFrame(by_year).to_csv(root / "transfer_years.csv", index=False, float_format="%.12g")
+    pd.DataFrame(rows).to_csv(root / f"{prefix}_uncertainty.csv", index=False, float_format="%.12g")
+    pd.DataFrame(by_year).to_csv(root / f"{prefix}_years.csv", index=False, float_format="%.12g")
+
+
+def audit_settlement(root: Path, expected_input: dict, params: dict) -> dict:
+    """只使用导出表复算每日现金，并对换股收益与广度仓位做四组合对照。"""
+    import json
+    from settlement import STYLES
+
+    meta = json.loads((root/"settlement.json").read_text(encoding="utf-8"))
+    if meta["input"] != expected_input:
+        raise ValueError("Second-session input changed")
+    summary = pd.read_csv(root/"settlement_comparison.csv", parse_dates=["start", "end"])
+    daily = pd.read_csv(root/"settlement_daily.csv", parse_dates=["date"])
+    trades = pd.read_csv(root/"settlement_rebalances.csv", parse_dates=["signal_date", "date", "completion"])
+    single = pd.read_csv(root/"execution_daily.csv", parse_dates=["date"])
+    single = single[single.strategy.eq(CONTROL) & single.execution.eq("staged") & single.cost_bps.eq(15)]
+    keys = ["market", "sample", "strategy", "execution", "cost_bps"]
+    paths = dict(iter(daily.groupby(keys)))
+    logs = dict(iter(trades.groupby(keys)))
+    expect = {(m, s, name, mode, fee) for m in ("sh", "sz")
+              for s in (("earlier", "course", "cash", "carry") if m == "sh" else ("earlier", "course"))
+              for name in STYLES for mode in ("next_open", "next_close") for fee in (15, 50)}
+    if (len(summary) != meta["scenarios"] or set(paths) != expect or set(logs) != expect
+            or summary.duplicated(keys).any() or set(summary.set_index(keys).index) != expect):
+        raise ValueError("Incomplete settlement comparison")
+    if (not np.isfinite(daily.select_dtypes("number").to_numpy()).all()
+            or (daily[["cash_before", "reserved", "sold", "bought", "cash"]] < -1e-11).any().any()
+            or (daily.reserved > daily.cash_before+1e-10).any()
+            or (daily.bought*(1+daily.cost_bps/10000) > daily.reserved+1e-10).any()
+            or (daily.nav <= 0).any() or (daily.cash > daily.nav+1e-10).any()
+            or (trades.max_participation > params["capacity_participation"]+1e-10).any()):
+        raise ArithmeticError("Invalid order reservation, cash or volume cap")
+    annual = params["annual_trading_days"]
+    rate = (params["management_fee_annual"]+params["custody_fee_annual"])/annual
+    max_error = 0.
+    for k, row in summary.set_index(keys).iterrows():
+        market, sample, name, mode, cost = k
+        d, t = paths[k], logs[k]
+        dates = pd.DatetimeIndex(d.date)
+        first = np.flatnonzero(~dates.to_period("M").duplicated())
+        if (not dates.equals(pd.DatetimeIndex(single.loc[single["sample"].eq(sample), "date"]))
+                or not dates[first].equals(pd.DatetimeIndex(t.date)) or dates[0] != row.start
+                or not dates[first+1].equals(pd.DatetimeIndex(t.completion)) or dates[-1] != row.end
+                or len(d) != row.observations or len(t) != row.rebalances
+                or not dates[first[1:]-1].equals(pd.DatetimeIndex(t.signal_date.iloc[1:]))
+                or (t.signal_date >= t.date).any()):
+            raise ValueError("Settlement session mismatch")
+        buys, sells = np.zeros(len(d)), np.zeros(len(d))
+        buys[first], buys[first+1], sells[first] = t.first_buys, t.second_buys, t.first_sales
+        np.testing.assert_allclose(d[["bought", "sold"]], np.column_stack([buys, sells]), rtol=0, atol=1e-10)
+        base = paths[(market, "course", name, mode, cost)]
+        nav0, cash0 = (base.nav.iloc[-1], base.cash.iloc[-1]) if sample == "carry" else (1., 1.)
+        fees = (buys+sells)*cost/10000
+        cash = cash0+np.cumsum(sells-buys-fees)
+        np.testing.assert_allclose(d.trading_cost, fees, atol=1e-10, rtol=0)
+        np.testing.assert_allclose(d.cash_before, np.r_[cash0, cash[:-1]], atol=1e-9, rtol=0)
+        np.testing.assert_allclose(d.cash, cash, atol=1e-9, rtol=0)
+        max_error = max(max_error, float(np.max(abs(cash-d.cash))))
+        allowed = np.zeros(len(d), dtype=bool)
+        if mode == "next_open":
+            allowed[first+1] = True
+        np.testing.assert_allclose(d.intraday.to_numpy()[~allowed], 0., atol=1e-10)
+        nav = d.nav.to_numpy()
+        np.testing.assert_allclose(nav, d.close_before_trades+d.intraday-fees, atol=1e-9, rtol=0)
+        ret = nav/np.r_[nav0, nav[:-1]]-1
+        np.testing.assert_allclose(d.return_net, ret, atol=1e-10, rtol=0)
+        dd = nav/np.maximum.accumulate(np.r_[nav0, nav])[1:]-1
+        product = np.prod((1+ret)*(1-rate))
+        np.testing.assert_allclose([row.total_return, row.max_drawdown, row.total_return_after_product_fees],
+                                   [nav[-1]/nav0-1, dd.min(), product-1], atol=1e-9, rtol=0)
+        if sample in ("carry", "cash"):
+            if pd.notna(row.annualized_return) or pd.notna(row.annualized_after_product_fees):
+                raise ValueError("Partial-year performance must not be annualized")
+        else:
+            np.testing.assert_allclose([row.annualized_return, row.annualized_after_product_fees, row.sharpe_rf0],
+                                       [(nav[-1]/nav0)**(annual/len(ret))-1, product**(annual/len(ret))-1,
+                                        np.sqrt(annual)*ret.mean()/ret.std(ddof=1)], atol=1e-9, rtol=0)
+    decomposition = []
+    for k, g in summary.groupby(["market", "sample", "execution", "cost_bps"]):
+        market, sample, mode, fee = k
+        statistic = "total_return" if sample in ("cash", "carry") else "annualized_return"
+        base, risk, selection, both = g.set_index("strategy").loc[list(STYLES), statistic]
+        score = ((selection-base)+(both-risk))/2
+        exposure = ((risk-base)+(both-selection))/2
+        if abs(score+exposure-(both-base)) > 1e-12:
+            raise ArithmeticError("Decomposition failed")
+        decomposition.append({"market": market, "sample": sample, "execution": mode, "cost_bps": fee,
+                              "measure": statistic, "selection_effect": score, "breadth_effect": exposure,
+                              "interaction_before_sharing": both-selection-risk+base, "total_difference": both-base})
+    pd.DataFrame(decomposition).to_csv(root/"settlement_decomposition.csv", index=False, float_format="%.12g")
+    same = daily[daily.execution.eq("next_open") & daily.cost_bps.eq(15)]
+    transfer_evidence(root, same[same.market.eq("sh")], same[same.market.eq("sz")], annual, prefix="settlement")
+    return {"scenarios": len(summary), "daily_rows": len(daily), "rebalances": len(trades),
+            "max_cash_error": max_error, "passed": True}

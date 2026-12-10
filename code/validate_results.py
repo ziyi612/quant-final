@@ -7,7 +7,7 @@ import pandas as pd
 from scipy.stats import norm
 from statsmodels.regression.linear_model import OLS
 
-from robustness import CANDIDATE, CONTROL, audit_execution, audit_replication, audit_transfer, paired_evidence
+from robustness import CANDIDATE, CONTROL, audit_execution, audit_replication, audit_settlement, audit_transfer, paired_evidence
 
 
 def allocation_liquidity(root: Path, params: dict) -> None:
@@ -107,6 +107,8 @@ def main():
     rotation = (audit_replication(root, params, summary["forward_check"])
                 if summary.get("replication_expected") else None)
     transfer = (audit_transfer(root, summary["transfer_input"], params) if summary.get("transfer_input") else None)
+    settlement = (audit_settlement(root, summary["settlement_input"], params)
+                  if summary.get("settlement_input") else None)
     paired_evidence(daily, annual, root)
     checks = []
     for strategy, d in daily.groupby("strategy", sort=False):
@@ -185,7 +187,7 @@ def main():
                      "qualification": "Market-only descriptive regression, not full factor alpha; CSI300 is a price index."})
     pd.DataFrame(risk).to_csv(root / "risk_episodes_and_beta.csv", index=False, encoding="utf-8-sig", float_format="%.12g")
     result = {"all_checks_passed": True, "execution": execution, "rotation": rotation,
-              "transfer": transfer, "independent_check_count": len(checks), "checks": checks,
+              "transfer": transfer, "settlement": settlement, "independent_check_count": len(checks), "checks": checks,
               "paired_comparisons": stats, "risk_episodes": risk,
               "limits": ["Reconciles exported results; does not certify historical data vintages or actual exchange fills.",
                          "HAC intervals describe this fixed historical comparison; model family and signal choices were not preregistered before the historical data existed."]}
@@ -213,6 +215,14 @@ def main():
         print(rows[["sample", "strategy", "annualized_return", "sharpe_rf0", "max_drawdown"]]
               .round(4).to_string(index=False))
         print("Results are historical. Transfer tests share market cycles. See transfer_uncertainty.csv.")
+    if settlement:
+        table = pd.read_csv(root/"settlement_comparison.csv")
+        selected = table[table.execution.eq("next_open") & table.cost_bps.eq(15)
+                         & table.strategy.isin([CONTROL, CANDIDATE])]
+        print(f"Validated {settlement['scenarios']} two-session scenarios. Second purchase at next open:")
+        print(selected[["market", "sample", "strategy", "total_return", "annualized_return",
+                        "annualized_after_product_fees", "max_drawdown", "benchmark_total_return"]]
+              .round(4).to_string(index=False, na_rep="--"))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,87 @@
+"""两次集合竞价的订单因果性与共享额度。"""
+import sys
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT/"code"))
+
+import research as r
+from market_data import Bundle
+from settlement import match_buy, replay, reserve_buy
+
+
+class SettlementTests(unittest.TestCase):
+    def test_reservation_fixes_quantities_and_never_recycles_a_rejection(self):
+        want = np.array([2., 1.])
+        ceiling = np.array([11., 12.])
+        reserved = reserve_buy(want, ceiling, 17., np.array([44., 24.]), 0.)
+        np.testing.assert_allclose(reserved.units, [1., .5])
+        self.assertAlmostEqual(reserved.reserve, 17.)
+        filled, cost = match_buy(reserved, np.array([8., 12.1]), np.ones(2, bool), 0.)
+        np.testing.assert_allclose(filled, [1., 0.])
+        self.assertEqual(cost.sum(), 8.)
+        with self.assertRaises(ArithmeticError):
+            match_buy(replace(reserved, cash_available=1.), ceiling, np.ones(2, bool), 0.)
+
+    def flip(self, *, cash=0., sale=True, day2_open=1., day2_close=1., mode="next_open", limit=1.5):
+        dates = pd.DatetimeIndex(["2025-12-31", "2026-01-05", "2026-01-06"])
+        codes = np.array(["600001.SH", "600002.SH"])
+        marks = np.array([[1., 1.], [1., 1.], [1., day2_close]])
+        frames = {"close": pd.DataFrame(marks), "adj_factor": pd.DataFrame(np.ones_like(marks)),
+                  "vol": pd.DataFrame([[1, 1], [int(sale), 1], [1, 1]]),
+                  "is_st": pd.DataFrame(np.zeros_like(marks))}
+        b = Bundle(frames, dates, codes, pd.DataFrame(marks), marks,
+                   np.full(2, np.datetime64("2000-01-01")), np.full(2, np.datetime64("NaT")),
+                   {}, pd.Series(np.ones(3), index=dates), [])
+        signal = SimpleNamespace(index=0, execute_index=1, date=dates[0], eligible=np.ones(2, bool),
+                                 adv=np.full(2, limit/0.05*100000), z=np.zeros((2, 4)))
+        cfg = dict(r.DEFAULT_CONFIG, backtest_start="2026-01-01", backtest_end="2026-01-06")
+        quote = {dates[-1]: (np.array([1., day2_open]), None)}
+        target = (None, np.array([1]), np.array([1.]), None, None)
+        with patch.object(r, "allocation", return_value=target):
+            return replay(b, [signal], {}, dict(initial_capital=1e8, cost_bps=15), cfg, quote,
+                          mode, initial=(np.array([1.-cash, 0.]), cash))
+
+    def test_no_same_close_netting(self):
+        daily, orders, _ = self.flip()
+        self.assertEqual(orders.first_buys.iloc[0], 0.)
+        self.assertAlmostEqual(orders.first_sales.iloc[0], 1.)
+        self.assertAlmostEqual(daily.cash.iloc[0], .9985)
+        self.assertAlmostEqual(daily.reserved.iloc[1], .9985)
+        self.assertGreater(orders.second_buys.iloc[0], 0.)
+        self.assertAlmostEqual(daily.nav.iloc[-1], 1.-daily.trading_cost.sum())
+
+    def test_blocked_first_sale_cannot_finance_second_day(self):
+        daily, trades, state = self.flip(sale=False)
+        np.testing.assert_array_equal(state[0], [1., 0.])
+        self.assertEqual(trades.second_buys.iloc[0], 0.)
+        np.testing.assert_array_equal(daily.cash, [0., 0.])
+
+    def test_second_close_does_not_set_open_quantity(self):
+        a, _, state = self.flip(day2_close=.93)
+        b, _, other = self.flip(day2_close=1.09)
+        pd.testing.assert_series_equal(a.iloc[0], b.iloc[0])
+        np.testing.assert_array_equal(state[0], other[0])
+        self.assertAlmostEqual(a.cash.iloc[-1], b.cash.iloc[-1])
+        self.assertAlmostEqual(b.nav.iloc[-1]-a.nav.iloc[-1], .16*state[0][1])
+        c, _, blocked = self.flip(day2_open=1.10)
+        self.assertEqual(blocked[0].sum(), 0.)
+        self.assertAlmostEqual(c.cash.iloc[-1], .9985)
+
+    def test_both_buys_share_one_participation_budget(self):
+        daily, trades, _ = self.flip(cash=.30, limit=.35, mode="next_close")
+        self.assertGreater(daily.bought.min(), 0.)
+        self.assertLessEqual(daily.bought.sum(), .35)
+        self.assertLessEqual(trades.max_participation.max(), .05+1e-12)
+        np.testing.assert_allclose(daily.intraday, 0., atol=1e-12)
+
+
+if __name__ == "__main__":
+    unittest.main()

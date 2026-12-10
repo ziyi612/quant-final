@@ -1,0 +1,303 @@
+"""先按已到账现金结算首日收盘买卖，下一交易日才允许再投入卖出回款。
+
+日涨跌、成交开关和次日开盘相对价无法识别集合竞价中的真实排队或冲击。
+重建第二交易日数据可运行 python code/settlement.py pack bars.sqlite data data/auctions.npz
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from continuation import readonly
+from market_data import describe
+from robustness import CANDIDATE, CONTROL
+
+STYLES = (CONTROL, "iv_breadth", "peer", CANDIDATE)
+
+
+def pack(bars: Path, data: Path, destination: Path):
+    panels = {}
+    with closing(readonly(bars)) as db:
+        for exchange, filename in (("sh", "market.npz"), ("sz", "transfer.npz")):
+            with np.load(data/filename, allow_pickle=False) as x:
+                dates = pd.DatetimeIndex(x["dates"])
+                codes = x["codes"]
+            if exchange == "sh":
+                with np.load(data/"forward.npz", allow_pickle=False) as x:
+                    dates = dates.append(pd.DatetimeIndex(x["dates"]))
+            first = np.flatnonzero(~dates.to_period("M").duplicated())
+            second = dates[first[dates[first] >= "2016-02-01"] + 1]
+            days = {d.strftime("%Y-%m-%d"): i for i, d in enumerate(second)}
+            query = ("SELECT date,open,preclose,tradestatus,volume,isST FROM daily_bars "
+                     "WHERE code=? AND adjustflag='3' AND date IN (" + ",".join("?" for _ in days) + ")")
+            relative = np.full((len(days), len(codes)), np.nan)
+            status = np.zeros(relative.shape, dtype=np.uint8)
+            for j, code in enumerate(codes):
+                symbol = exchange+"."+code[:6]
+                for d, op, prior, traded, volume, st in db.execute(query, (symbol, *days)):
+                    if traded == 1 and (volume or 0) > 0 and (op or 0) > 0 and (prior or 0) > 0:
+                        relative[days[d], j] = op/prior
+                        if exchange == "sz":
+                            status[days[d], j] = 1 + 2*st
+            panels[exchange+"_dates"] = second.to_numpy("datetime64[D]")
+            panels[exchange+"_codes"] = codes
+            panels[exchange+"_relative"] = relative
+            if exchange == "sz":
+                panels["sz_status"] = status
+    np.savez_compressed(destination, **panels)
+
+
+def second_prices(path, exchange, bundle):
+    """对齐每月第二个交易日。深市快照额外需要这一天的成交和 ST 标志。"""
+    with np.load(path, allow_pickle=False) as data:
+        codes = data[exchange+"_codes"]
+        days = pd.DatetimeIndex(data[exchange+"_dates"])
+        values = data[exchange+"_relative"]
+        if exchange == "sz":
+            status = data["sz_status"]
+            if (status.shape != values.shape or not np.isin(status, (0, 1, 3)).all()
+                    or not np.array_equal(status > 0, np.isfinite(values))):
+                raise ValueError("Inconsistent Shenzhen auction flags")
+        else:
+            status = None
+    if (not np.array_equal(codes, bundle.codes) or days.has_duplicates
+            or values.shape != (len(days), len(codes)) or np.isinf(values).any() or (values <= 0).any()):
+        raise ValueError("Invalid auction fields")
+    return {day: (values[i], status[i] if status is not None else None) for i, day in enumerate(days)}
+
+
+@dataclass(frozen=True)
+class ReservedBuy:
+    units: np.ndarray
+    ceiling: np.ndarray
+    cash_available: float
+    reserve: float
+
+
+def reserve_buy(request, ceiling, cash, remaining, fee):
+    """委托数量只依赖上次收盘后已知的目标、价格上界、参与限额和现金。"""
+    if (cash < -1e-12 or fee < 0 or (remaining < -1e-12).any()
+            or (request < 0).any() or (ceiling < 0).any()
+            or not np.isfinite([cash, fee]).all()
+            or not all(np.isfinite(x).all() for x in (request, ceiling, remaining))):
+        raise ValueError("Invalid settlement inputs")
+    max_units = np.divide(np.maximum(remaining, 0.), ceiling, out=np.zeros_like(request), where=ceiling > 0)
+    qty = np.minimum(request, max_units)
+    quote = (qty @ ceiling)*(1+fee)
+    if quote > 0:
+        qty *= min(1., max(cash, 0.)/quote)
+    return ReservedBuy(qty, ceiling, cash, float((qty @ ceiling)*(1+fee)))
+
+
+def match_buy(order, price, can_buy, fee):
+    valid = can_buy & np.isfinite(price) & (price > 0) & (price <= order.ceiling)
+    filled = np.where(valid, order.units, 0.)
+    spent = filled*np.where(valid, price, 0.)
+    if (order.reserve > order.cash_available+1e-12 or spent.sum()*(1+fee) > order.reserve+1e-12):
+        raise ArithmeticError("Purchase was not fully funded")
+    return filled, spent
+
+
+def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None):
+    """首日收盘只能用原现金买入。余单在次日开盘或收盘结算，两个交易日共用一次限额。"""
+    import research as r
+    from adaptive import trade_limits
+    from execution import plan
+
+    if mode not in ("next_open", "next_close"):
+        raise ValueError("Unrecognized second auction")
+    schedule = {s.execute_index: s for s in signals}
+    start = int(b.dates.searchsorted(cfg["backtest_start"]))
+    end = int(b.dates.searchsorted(cfg["backtest_end"], side="right"))
+    if (min(schedule) != start or max(schedule)+1 >= end or len(schedule) != len(signals)
+            or any(b.dates[i+1] not in prices or s.index+1 != i or i+1 in schedule
+                   for i, s in schedule.items())):
+        raise ValueError("Missing or misaligned second session")
+    units, cash = (np.zeros(len(b.codes)), 1.) if initial is None else (initial[0].copy(), initial[1])
+    previous = float(cash + units @ b.marks[start-1])
+    fee = spec["cost_bps"]/10000
+    star = np.char.startswith(b.codes, "688") | np.char.startswith(b.codes, "689")
+    upper = np.where(star, 1.2, 1.1)
+    daily, records = [], []
+    for i in range(start, end):
+        date = b.dates[i]
+        if i in schedule:
+            signal = schedule[i]
+            _, selected, weights, _, _ = r.allocation(signal, units > 0, spec, cfg, b, forecasts)
+            limits = trade_limits(signal.adv, spec["initial_capital"], cfg["capacity_participation"])
+            target = np.zeros_like(units)
+            target[selected] = weights
+            orders = plan(units, cash, b.marks[i-1], target, limits, upper)
+            first_buy = reserve_buy(orders.buy, orders.ceiling, cash, limits, fee)
+            sell_order = np.minimum(orders.sell, np.divide(limits, orders.ceiling,
+                                    out=np.zeros_like(units), where=orders.ceiling > 0))
+            base_nav = previous
+        ended = b.out <= np.datetime64(date.date())
+        units[ended] = 0.
+        mark = b.marks[i]
+        pre = float(cash + units @ mark)
+        bought = sold = intraday = reserved = 0.
+        cash_before = cash
+        if i in schedule:
+            can_buy, can_sell = r.trade_masks(b, i, cfg)
+            accepted, paid1 = match_buy(first_buy, mark, can_buy & ~ended, fee)
+            released = np.where(can_sell & ~ended & (mark <= orders.ceiling), sell_order, 0.)
+            proceeds = released * mark
+            sold, bought = float(proceeds.sum()), float(paid1.sum())
+            units += accepted - released
+            # 到这里才收到首日卖出的回款。第二笔委托完全在本次收盘后定量。
+            cash = max(0., cash - bought*(1+fee)) + sold*(1-fee)
+            reserved = first_buy.reserve
+            notional1 = paid1+proceeds
+            remaining = np.maximum(orders.buy-accepted, 0.)
+            second_buy = reserve_buy(remaining, mark*upper, cash, limits-notional1, fee)
+        elif i-1 in schedule:
+            relative, flags = prices[date]
+            if flags is None:
+                st = b.frames["is_st"].iloc[i].to_numpy() == 1
+                traded = b.frames["vol"].iloc[i].to_numpy() > 0
+            else:
+                st, traded = flags == 3, flags > 0
+            limit = np.where(star, cfg["star_limit_proxy"],
+                             np.where(st, cfg["st_limit_proxy"], cfg["mainboard_limit_proxy"]))
+            if mode == "next_open":
+                price = b.marks[i-1]*relative
+                possible = np.isfinite(relative) & (relative > 0)
+            else:
+                price = mark
+                relative = np.divide(mark, b.marks[i-1], out=np.zeros_like(mark), where=b.marks[i-1] > 0)
+                possible = traded
+            if cfg["approximate_price_limit_filter"]:
+                possible = possible & (relative-1 < limit)
+            filled, paid2 = match_buy(second_buy, price, possible & ~ended, fee)
+            bought = float(paid2.sum())
+            reserved = second_buy.reserve
+            intraday = float(filled @ mark - bought)
+            units += filled
+            cash = max(0., cash-bought*(1+fee))
+            total = notional1+paid2
+            if (total > limits+1e-12).any() or (accepted+filled > orders.buy+1e-12).any():
+                raise ArithmeticError("Two-day order exceeded original units or participation")
+            participation = np.divide(total*spec["initial_capital"], signal.adv*1000, out=np.zeros_like(total),
+                                      where=signal.adv > 0)
+            records.append({"signal_date": signal.date, "date": b.dates[i-1], "completion": date,
+                            "target": float(target.sum()), "selected": len(selected),
+                            "effective_target_count": float(target.sum()**2/(target @ target)) if target.any() else 0.,
+                            "target_size_z": float(target @ np.nan_to_num(signal.z[:, 1])),
+                            "first_buys": paid1.sum(), "first_sales": proceeds.sum(), "second_buys": bought,
+                            "turnover": total.sum()/(2*base_nav), "max_participation": participation.max(),
+                            "fills": int((notional1 > 1e-12).sum()+(paid2 > 1e-12).sum())})
+        cost = (bought+sold)*fee
+        nav = float(cash + units @ mark)
+        if (not np.isfinite(nav) or nav <= 0 or cash < -1e-11 or (units < -1e-11).any()
+                or abs(nav - (pre+intraday-cost)) > 1e-10 or abs(cash_before+sold-bought-cost-cash) > 1e-10):
+            raise ArithmeticError(f"Two-session accounting error on {date}")
+        daily.append({"date": date, "prior": previous, "close_before_trades": pre,
+                      "cash_before": cash_before, "reserved": reserved, "bought": bought,
+                      "sold": sold, "intraday": intraday, "trading_cost": cost, "nav": nav,
+                      "return_net": nav/previous-1, "cash": cash, "holdings": int((units > 0).sum())})
+        previous = nav
+    return pd.DataFrame(daily), pd.DataFrame(records), (units, cash)
+
+
+def study_market(root, path, market):
+    import research as r
+    from adaptive import Forecast, peer_score
+    from continuation import extend_bundle, read_extension
+    from forward import END
+    from market_data import load_bundle
+    from replication import summarize
+    from transfer import START, load_panel
+
+    cfg = dict(r.DEFAULT_CONFIG, data_dir=root, backtest_start=START)
+    if market == "sh":
+        b = load_bundle(cfg)
+        x = read_extension(root/"forward.npz", b)
+        adv = None
+    else:
+        b, adv, _ = load_panel(root/"transfer.npz", root/"market.npz")
+    prices = second_prices(path, market, b)
+    all_signals = [s for s in r.build_signals(b, cfg, adv20=adv) if s.execute_index is not None]
+
+    def predict(panel, signals):
+        return {s.index: Forecast({"peer5": peer_score(panel, s)}, {}, np.nan) for s in signals}
+
+    fc = predict(b, all_signals)
+    if market == "sh":
+        live = extend_bundle(b, x, cfg["history_window"])
+        later = dict(cfg, backtest_start="2026-01-01", backtest_end=END)
+        recent = [s for s in r.build_signals(live, later) if s.execute_index is not None]
+        future = predict(live, recent)
+    earlier = [s for s in all_signals if s.date < pd.Timestamp("2017-12-01")]
+    course = [s for s in all_signals if s.date >= pd.Timestamp("2017-12-01")]
+    metrics, paths, events = [], [], []
+
+    def run(sample, panel, signals, scores, spec, mode, initial=None):
+        start = panel.dates[signals[0].execute_index]
+        end = "2017-12-31" if sample == "earlier" else str(panel.dates[-1].date())
+        p = dict(cfg, backtest_start=str(start.date()), backtest_end=end)
+        daily, logs, state = replay(panel, signals, scores, spec, p, prices, mode, initial)
+        keys = {"market": market, "sample": sample, "strategy": spec["strategy"],
+                "cost_bps": spec["cost_bps"], "execution": mode}
+        short = sample in ("carry", "cash")
+        stats = summarize(daily, logs, panel, p, initial is None, short)
+        annual = p["annual_trading_days"]
+        daily_rate = (p["management_fee_annual"]+p["custody_fee_annual"])/annual
+        product = (1+stats["total_return"])*(1-daily_rate)**len(daily)
+        metrics.append({**keys, **stats, "total_return_after_product_fees": product-1,
+                        "annualized_after_product_fees": np.nan if short else product**(annual/len(daily))-1})
+        paths.append(daily.assign(**keys))
+        events.append(logs.assign(**keys))
+        return state
+
+    fixed = {item["strategy"]: item for item in r.make_specs(cfg)}
+    for mode in ("next_open", "next_close"):
+        for name in STYLES:
+            for fee in (15, 50):
+                spec = dict(fixed[name], cost_bps=fee)
+                run("earlier", b, earlier, fc, spec, mode)
+                state = run("course", b, course, fc, spec, mode)
+                if market == "sh":
+                    run("carry", live, recent, future, spec, mode, state)
+                    run("cash", live, recent, future, spec, mode)
+    return pd.DataFrame(metrics), pd.concat(paths, ignore_index=True), pd.concat(events, ignore_index=True)
+
+
+def study(output, data, panel):
+    from research import save_csv, write_json
+    results = [study_market(data, panel, market) for market in ("sh", "sz")]
+    for key, values in zip(("comparison", "daily", "rebalances"), zip(*results)):
+        save_csv(pd.concat(values, ignore_index=True), output / f"settlement_{key}.csv")
+    write_json(output/"settlement.json", {
+        "input": describe(panel), "scenarios": sum(len(result[0]) for result in results),
+        "scope": "Two-session orders were investigated after the original historical and Shanghai "
+                 "2026 comparisons. No outcome is a prospective return.",
+        "first": "Cash available before the auction funds all first-session closing buys. "
+                 "First-session sale proceeds cannot fund purchases at that auction.",
+        "second": "Only original unfilled buy quantities may be submitted at the next open or close. "
+                  "Both sessions share one signal-date ADV allowance. No sell retry.",
+        "caveats": "Daily auction proxies, fractional adjusted units, and assumed proportional costs. "
+                   "No queue priority, actual broker execution or guaranteed market liquidity."})
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    build = commands.add_parser("pack")
+    for key in ("bars", "data", "destination"):
+        build.add_argument(key, type=Path)
+    check = commands.add_parser("check")
+    for key in ("output", "data", "panel"):
+        check.add_argument(key, type=Path)
+    a = parser.parse_args()
+    if a.command == "pack":
+        pack(a.bars, a.data, a.destination)
+        print(describe(a.destination))
+    else:
+        print("Testing fully reserved first-close orders and second-day purchases...", flush=True)
+        study(a.output, a.data, a.panel)
