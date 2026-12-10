@@ -137,11 +137,15 @@ def load_panel(path: Path, market: Path):
     return from_arrays(x, calendar, index, path)
 
 
-def from_arrays(x, calendar, index, path, *, market="sz", start=START):
+def from_arrays(x, calendar, index, path, *, market="sz", start=START, chinext=False):
     codes = x["codes"]
     dates = pd.DatetimeIndex(calendar, name="date")
     signals, executions = period_indices(dates, start)
     prefixes = {"sz": PREFIXES, "sh": ("600", "601", "603", "605")}[market]
+    if chinext:
+        if market != "sz":
+            raise ValueError("ChiNext listings must trade on SZSE")
+        prefixes = ("300", "301", "302")
     n, m = len(dates), len(codes)
     if (not np.array_equal(calendar, x["dates"]) or dates.has_duplicates or not dates.is_monotonic_increasing
             or len(np.unique(codes)) != m or not all(code.endswith("."+market.upper()) and code.startswith(prefixes)

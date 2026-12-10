@@ -15,7 +15,7 @@ from typing import Any
 from adaptive import Forecast, market_breadth, peer_score, risk_budget, trade_limits, walk_forward
 from forward import AS_OF, check_forward
 from robustness import CANDIDATE, CONTROL, score_attribution, score_audit
-from market_data import Bundle, describe, load_bundle, sha256, month_ends
+from market_data import Bundle, describe, load_bundle, sha256, month_ends, wide_bands, price_limits
 
 import numpy as np
 import pandas as pd
@@ -263,6 +263,11 @@ def allocation(signal: Signal, held: np.ndarray, spec: dict, cfg: dict,
     if spec["risk_budget"] == "breadth":
         _, exposure = market_breadth(bundle, signal)
         weights = weights * exposure
+    elif spec["risk_budget"] == "confirmed":
+        exposure = float(spec["confirmed_exposure"][signal.index])
+        if not 0.5 <= exposure <= 1.:
+            raise ValueError("Invalid breadth position")
+        weights = weights * exposure
     elif spec["risk_budget"]:
         exposure, risk = risk_budget(bundle, signal, selected, weights, cfg)
         weights = weights * exposure
@@ -305,7 +310,7 @@ def rebalance(units: np.ndarray, cash: float, marks: np.ndarray, selected: np.nd
     return units, cash, buys, sells, fees
 
 
-def trade_masks(bundle: Bundle, i: int, cfg: dict) -> tuple:
+def trade_masks(bundle: Bundle, i: int, cfg: dict, *, bands=None) -> tuple:
     close = bundle.frames["close"].iloc[i].to_numpy()
     vol = bundle.frames["vol"].iloc[i].to_numpy()
     can = np.isfinite(close) & (close > 0) & np.isfinite(vol) & (vol > 0)
@@ -314,10 +319,10 @@ def trade_masks(bundle: Bundle, i: int, cfg: dict) -> tuple:
     can &= np.isfinite(factor) & (factor > 0)
     previous = np.divide(bundle.marks[i-1], factor, out=np.full_like(close, np.nan), where=factor > 0)
     delta = np.divide(close, previous, out=np.full_like(close, np.nan), where=previous > 0) - 1
-    star = np.char.startswith(bundle.codes, "688") | np.char.startswith(bundle.codes, "689")
+    if bands is None:
+        bands = wide_bands(bundle.codes)
     st = bundle.frames["is_st"].iloc[i].to_numpy() == 1
-    limit = np.where(st, cfg["st_limit_proxy"], cfg["mainboard_limit_proxy"])
-    limit = np.where(star, cfg["star_limit_proxy"], limit)
+    limit = price_limits(bands, bundle.dates[i], st, cfg)
     if cfg.get("legacy_limits"):
         # 保留原报告用的未复权昨收比较，便于复核历史表格。
         previous = bundle.frames["close"].iloc[:i].ffill().iloc[-1].to_numpy()

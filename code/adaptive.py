@@ -102,7 +102,7 @@ def market_breadth(bundle, signal, windows=(63, 126, 252)):
     return breadth, float(np.clip(2 * breadth, 0.5, 1.0))
 
 
-def peer_score(bundle, signal, groups=5):
+def peer_score(bundle, signal, groups=5, *, trend=None):
     """按信号日总市值分组，在同等规模的股票之间比较质量、估值和交易拥挤。
 
     四个维度等预算。价值兼看账面和盈利，防御兼看价格和成交额，
@@ -116,8 +116,11 @@ def peer_score(bundle, signal, groups=5):
     pe = bundle.frames["pe_ttm"].iloc[i].to_numpy()[ids]
     mv = bundle.frames["total_mv"].iloc[i].to_numpy()[ids]
     earnings = np.divide(1., pe, out=np.full_like(pe, np.nan), where=pe > 0)
+    momentum = signal.raw[ids, 2] if trend is None else np.asarray(trend, dtype=float)
+    if momentum.shape != ids.shape or not np.isfinite(momentum).all():
+        raise ValueError("Invalid trend for eligible securities")
     characteristics = np.column_stack((signal.raw[ids, 0], earnings, signal.raw[ids, 3],
-                                       -signal.adv[ids] / mv, signal.raw[ids, 2]))
+                                       -signal.adv[ids] / mv, momentum))
     global_ranks = np.column_stack([centered_rank(x) for x in characteristics.T])
     local_ranks = np.empty_like(global_ranks)
     for group in np.array_split(np.argsort(mv, kind="stable"), groups):

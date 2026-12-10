@@ -11,6 +11,7 @@ python run.py --core-only         只复算沪深核心对照，输出 results_c
 python run.py --capacity-stress   仅复算 180 组规模和冲击情景，输出 results_capacity/capacity_stress_comparison.csv
 python code/cohorts.py            比较不同建仓年份和剔除单年的结果
 python code/turnover.py           检验降低换手的交易方法，分解仓位、持股、补买和费用影响
+python code/persistence.py        逐段剔除检验趋势，比较沪市、深市主板与创业板的同口径结果
 python run.py --with-figures      同时生成原课程图表
 python run.py --legacy-limits     复核原报告的停牌估值和未复权昨收涨跌停口径
 python -m unittest discover -s tests  检查关键边界和时序

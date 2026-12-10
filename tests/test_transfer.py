@@ -67,7 +67,7 @@ class TransferTests(unittest.TestCase):
     def test_changed_tickers_have_one_continuous_position(self):
         from market_data import CODE_CHANGES, listed_as
         for code, (former, first) in CODE_CHANGES.items():
-            if not code.startswith("sz."):
+            if not code.startswith("sz.00"):
                 continue
             label = code[3:]+".SZ"
             self.assertEqual((self.b.codes == label).sum(), 1)

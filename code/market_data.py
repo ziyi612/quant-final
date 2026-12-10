@@ -24,12 +24,36 @@ MONTHLY = ("pb", "total_mv", "pe_ttm")
 # https://static.cninfo.com.cn/finalpage/2018-12-24/1205685040.PDF#page=35
 # https://static.cninfo.com.cn/finalpage/2019-12-16/1207164397.PDF#page=1
 # https://static.sse.com.cn/cs/zhs/scfw/gg/ssgs/2011-03-09/601607_2010_n.pdf#page=197
+# https://static.cninfo.com.cn/finalpage/2025-02-07/1222485220.PDF#page=2
 CODE_CHANGES = {
+    "sz.302132": ("sz.300114", "2025-02-17"),
     "sz.001872": ("sz.000022", "2018-12-26"),
     "sz.001914": ("sz.000043", "2019-12-16"),
     "sh.601607": ("sh.600849", "2010-03-05"),
 }
 PERMANENT = {old: new for new, (old, day) in CODE_CHANGES.items()}
+
+
+# https://www.szse.cn/aboutus/trends/conference/t20200821_580925.html
+# https://www.szse.cn/disclosure/notice/general/t20200710_579459.html
+REFORM = pd.Timestamp("2020-08-24")
+OLD_EXIT = ("300216.SZ", "300156.SZ", "300090.SZ")
+
+
+def wide_bands(codes):
+    """返回改革前后的 20% 板块标志。改革前已进入退市整理期的三只股票沿用 10%。"""
+    star = np.char.startswith(codes, "688") | np.char.startswith(codes, "689")
+    growth = np.char.startswith(codes, "30") & np.char.endswith(codes, ".SZ")
+    old_exit = np.isin(codes, OLD_EXIT)
+    return star, star | (growth & ~old_exit), old_exit
+
+
+def price_limits(bands, day, st, cfg):
+    """沿用日线涨跌停代理。改革后创业板风险警示股也用宽限幅，过渡期例外仍按 10%。"""
+    after = int(day >= REFORM)
+    narrow = st & ~bands[2] if after else st
+    return np.where(bands[after], cfg["star_limit_proxy"],
+                    np.where(narrow, cfg["st_limit_proxy"], cfg["mainboard_limit_proxy"]))
 
 
 def listed_as(symbol, day):
