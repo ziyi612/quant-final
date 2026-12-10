@@ -74,6 +74,47 @@ class AttributionTests(unittest.TestCase):
         self.assertNotIn("maximum_drawdown", flat)
 
 
+class ExitTests(unittest.TestCase):
+    def test_confirmed_halts_only_and_fixed_denominator(self):
+        from liquidation import exit_mean
+        traded, halt = (1, 300, 4_000.), (0, None, None)
+        self.assertEqual(exit_mean([traded]*15+[halt]*5), 3.)
+        self.assertEqual(exit_mean([traded]*18+[halt]), 0.)
+        self.assertEqual(exit_mean([traded]*20), 0.)
+        self.assertEqual(exit_mean([halt]*20), 0.)
+        for missing in ((1, 1, None), (None, None, None), (0, 100, 50.), (1, 0, 50.)):
+            self.assertEqual(exit_mean([traded]*18+[halt, missing]), 0.)
+
+    def test_extra_limit_cannot_modify_eligible_stocks_or_an_existing_limit(self):
+        from liquidation import alternative
+        signal = r.Signal(0, pd.Timestamp("2021-12-31"), 1, np.array([True, False, False]),
+                          np.ones((3, 4)), np.array([30000., 9000., np.nan]),
+                          np.ones((3, 4)), np.ones(3))
+        modified = alternative([signal], np.array([[0., 0., 6000.]]))[0]
+        self.assertTrue(np.isnan(signal.adv[-1]))
+        self.assertIs(signal.eligible, modified.eligible)
+        np.testing.assert_array_equal(modified.adv, [30000., 9000., 6000.])
+        for values in ([1., 0., 0.], [0., 1., 0.], [0., 0., -2.], [0., 0., np.nan]):
+            with self.assertRaises(ValueError):
+                alternative([signal], np.array([values]))
+
+    def test_no_repurchase_and_no_exit_proceeds_on_terminal_date(self):
+        from liquidation import exit_sales
+        dates = pd.to_datetime(["2021-12-31", "2022-01-04", "2022-01-05"])
+        b = SimpleNamespace(dates=dates, marks=np.ones((3, 2)), codes=np.arange(2),
+                            out=np.array(["NaT", "2022-01-04"], dtype="datetime64[D]"))
+        s = SimpleNamespace(date=dates[0], execute_index=1)
+        positions = [np.ones(2), np.array([.5, 0.])]
+        run = lambda final: exit_sales(b, [s], np.full((1, 2), 10.), positions, (final, 0.), 1, 1000., .05)
+        orders = run(positions[-1])
+        np.testing.assert_array_equal(orders.sale, [.5, 0.])
+        with self.assertRaisesRegex(ArithmeticError, "buying"):
+            run(np.array([.55, 0.]))
+        positions[-1][0] = .45
+        with self.assertRaisesRegex(ArithmeticError, "limit"):
+            run(positions[-1])
+
+
 class SettlementTests(unittest.TestCase):
     def test_reservation_fixes_quantities_and_never_recycles_a_rejection(self):
         want = np.array([2., 1.])

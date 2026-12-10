@@ -161,6 +161,10 @@ def main():
         from followup import audit
         followup = audit(root, summary["followup_input"], params)
     overview = study_overview(root, params) if followup else None
+    exits = None
+    if summary.get("exit_input"):
+        from liquidation import audit as audit_exits
+        exits = audit_exits(root, summary["exit_input"], params)
     attribution = None
     if settlement:
         from attribution import audit as audit_attribution
@@ -244,7 +248,7 @@ def main():
     pd.DataFrame(risk).to_csv(root / "risk_episodes_and_beta.csv", index=False, encoding="utf-8-sig", float_format="%.12g")
     result = {"all_checks_passed": True, "execution": execution, "rotation": rotation,
               "transfer": transfer, "settlement": settlement, "followup": followup, "overview": overview, "impact": impact,
-              "attribution": attribution, "independent_check_count": len(checks), "checks": checks,
+              "exits": exits, "attribution": attribution, "independent_check_count": len(checks), "checks": checks,
               "paired_comparisons": stats, "risk_episodes": risk,
               "limits": ["Reconciles exported results; does not certify historical data vintages or actual exchange fills.",
                          "HAC intervals describe this fixed historical comparison; model family and signal choices were not preregistered before the historical data existed."]}
@@ -293,6 +297,12 @@ def main():
         print(chosen[["sample", "strategy", "total_return", "benchmark_total_return", "max_drawdown"]]
               .round(4).to_string(index=False))
         print("See study_overview.csv for matched net returns in both markets.")
+    if exits:
+        sensitivity = pd.read_csv(root/"exit_comparison.csv")
+        rows = sensitivity[sensitivity.strategy.eq(CANDIDATE) & sensitivity["sample"].eq("carry")]
+        print("Exit sensitivity on carried positions. These are post-hoc scenarios. See exit_comparison.csv.")
+        print(rows[["market", "policy", "total_return", "largest_prior_weight", "max_drawdown"]]
+              .round(4).to_string(index=False))
 
 
 if __name__ == "__main__":

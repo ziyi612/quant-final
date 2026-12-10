@@ -1027,8 +1027,10 @@ def main() -> None:
     settlement_input = describe(auctions) if transfer_input is not None and auctions.is_file() else None
     supplement = cfg["data_dir"] / "followup.npz"
     followup_input = describe(supplement) if settlement_input is not None and supplement.is_file() else None
+    exit_path = cfg["data_dir"] / "exit.npz"
+    exit_input = describe(exit_path) if followup_input is not None and exit_path.is_file() else None
     summary = {"followup_input": followup_input, "replication_expected": replication_expected, "transfer_input": transfer_input,
-               "settlement_input": settlement_input,
+               "settlement_input": settlement_input, "exit_input": exit_input,
                "parameters_sha256": parameter_hash, "forward_check": forward_info, "title": cfg["project_title"], "elapsed_seconds": time.time()-started,
                "strategies": len(runs), "trade_date_count": len(runs["research"]["daily"]),
                "signals_count_including_latest_unexecuted": len(signals),

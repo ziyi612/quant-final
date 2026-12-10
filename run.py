@@ -31,6 +31,9 @@ peer_increment 是剔除四个原有风格后的评分贡献。补买日内盈�
 outside_contributions.csv 逐股列出当月不再合格但尚未卖完的旧仓对区间收益的贡献。首日和
 此后贡献合计为该股截面外损益。no_capacity_pnl 统计缺少完整成交额窗口时的子集，不能重复相加。
 这些股票的日初权重可能因涨跌或卖出限制超过单股目标上限。
+exit_comparison.csv 并列展示退出压力测试。original 要求 20 个交易日成交额均为正，halt_zero
+仅在卖出不合格旧仓时把明确停牌日的成交额计零，same_start 从原年末持仓起只改变后续退出。
+这是发现深市续持组合对个别旧仓敏感后追加的检验。结果应与 study_overview.csv 一起解读。
 settlement_uncertainty.csv 和 transfer_uncertainty.csv 对沪深同一时段同步抽样，保留共同市场波动。
 settlement_rolling.csv 逐月滚动比较连续 36 个月，窗口彼此重叠。settlement_omit_year.csv
 从已有收益路径中依次剔除一年，用于检查单一年份的影响，期间不重新拟合或重置仓位。
@@ -69,6 +72,7 @@ def core_study(project: Path, data: Path, output: Path):
     # 与完整流程读回中间表时保持同一输出精度。
     table = pd.read_csv(io.StringIO(full.to_csv(index=False, float_format="%.12g")))
     overview_table(output, DEFAULT_CONFIG, table)
+    print("Core results use the original exit rule. For concentration and delayed exits, run the full study.")
     print(f"Core results saved to {(output / 'study_overview.csv').resolve()}")
 
 
@@ -88,7 +92,10 @@ def main() -> None:
     python = [sys.executable, "-B"]
     data = args.data_dir or project / "data"
     if args.config is None and args.data_dir is None and not args.legacy_limits:
-        for name in ("market.npz", "forward.npz", "transfer.npz", "auctions.npz", "followup.npz"):
+        inputs = ["market.npz", "forward.npz", "transfer.npz", "auctions.npz", "followup.npz"]
+        if not args.core_only:
+            inputs.append("exit.npz")
+        for name in inputs:
             if not (data / name).is_file():
                 raise FileNotFoundError(f"Missing input in the default study: {name}")
     if args.core_only:
@@ -117,6 +124,8 @@ def main() -> None:
                         data / "auctions.npz"], check=True)
     if summary.get("followup_input"):
         subprocess.run([*python, code / "followup.py", "check", output, data], check=True)
+    if summary.get("exit_input"):
+        subprocess.run([*python, code / "liquidation.py", "check", output, data], check=True)
     subprocess.run([*python, code / "validate_results.py", "--results", output], check=True)
     if args.with_figures:
         subprocess.run([*python, code / "figures.py", "--results", output,
