@@ -267,21 +267,34 @@ def check_ledger(d, trades, dates, first, fee, eligible, cfg):
             or not np.array_equal(trades.completion.values, dates[first+1])
             or not np.array_equal(trades.selected, np.minimum(eligible, cfg["main_holdings"]))):
         raise ValueError("Historical trade calendar or selection mismatch")
+    return check_account(d, trades, first-first[0], fee, cfg, 1., 1.)
+
+
+def check_account(d, trades, first, fee, cfg, starting_nav, starting_cash):
+    """用两次成交额重建现金、换手和日收益，允许区间从任意已有持仓开始。"""
     cap = cfg["inverse_volatility_weight_cap"]
     if ((trades.max_participation > cfg["capacity_participation"]+1e-10).any()
             or (trades.target > np.minimum(1., trades.selected*cap)+1e-10).any()
             or (trades.effective_target_count > trades.selected+1e-8).any()
             or (trades[["first_buys", "second_buys", "first_sales", "max_participation",
                         "target", "turnover", "fills"]] < -1e-11).any().any()):
-        raise ArithmeticError("Historical portfolio limit exceeded")
-    first = first-first[0]
+        raise ArithmeticError("Portfolio limit exceeded")
+    return check_funding(d, trades, first, fee, starting_nav, starting_cash)
+
+
+def check_funding(d, trades, first, fee, starting_nav, starting_cash):
+    if ((d[["cash", "cash_before", "reserved", "bought", "sold", "holdings"]] < -1e-10).any().any()
+            or (d.nav <= 0).any() or (d.cash > d.nav+1e-9).any()
+            or (d.reserved > d.cash_before+1e-9).any()
+            or (d.bought*(1+fee/10000) > d.reserved+1e-9).any()):
+        raise ArithmeticError("Invalid daily funding")
     buy, sell = np.zeros(len(d)), np.zeros(len(d))
     buy[first], buy[first+1], sell[first] = trades.first_buys, trades.second_buys, trades.first_sales
     fees = (buy+sell)*fee/10000
-    cash = 1+np.cumsum(sell-buy-fees)
+    cash = starting_cash+np.cumsum(sell-buy-fees)
     nav = d.nav.to_numpy()
-    prior = np.r_[1., nav[:-1]]
-    expected = np.column_stack([prior, buy, sell, fees, np.r_[1., cash[:-1]], cash, nav/prior-1,
+    prior = np.r_[starting_nav, nav[:-1]]
+    expected = np.column_stack([prior, buy, sell, fees, np.r_[starting_cash, cash[:-1]], cash, nav/prior-1,
                                 d.close_before_trades+d.intraday-fees])
     exported = d[["prior", "bought", "sold", "trading_cost", "cash_before", "cash", "return_net", "nav"]]
     np.testing.assert_allclose(exported, expected, atol=1e-9, rtol=1e-10)

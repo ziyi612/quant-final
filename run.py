@@ -8,6 +8,7 @@
 """沪深多因子回测。安装上列依赖后在项目根目录运行 python run.py，无需联网获取行情。
 
 python run.py --core-only         只复算沪深核心对照，输出 results_core/study_overview.csv
+python run.py --capacity-stress   仅复算 180 组规模和冲击情景，输出 results_capacity/capacity_stress_comparison.csv
 python run.py --with-figures      同时生成原课程图表
 python run.py --legacy-limits     复核原报告的停牌估值和未复权昨收涨跌停口径
 python -m unittest discover -s tests  检查关键边界和时序
@@ -63,7 +64,22 @@ risk_rebalances.csv 中 planned_weight 是按卖出上限保留旧仓、尚未�
 可能超过 100%。realized_weight 是实际成交后的股票仓位，realized_bound 用成交后持仓和原信号
 窗口估计风险。18% 是事前预算，成交后可能超出，详见 over_budget_after_fills。
 risk_matched.csv 按全期波动率将同一对照中的较高风险组合与现金混合，便于比较同样风险下的表现。
-该表是事后分析，假设现金收益为零，未追加调仓费用。历史表现不能保证未来收益。
+该表是事后分析，假设现金收益为零，未追加调仓费用。
+continuity_comparison.csv 分别在 2016 年 2 月、2018 年 1 月及 2026 年 1 月比较四个起点。
+continuous 从 2005 年 2 月延续资产和份额。wealth_only 保留总资产但空仓，weights_only 保留
+持仓和现金比例但重设为 1 亿元，restart 从 1 亿元空仓开始。后三者均为分段假设，不计重设费用。
+continuity_effects.csv 按两种改变顺序的平均值拆分资金规模及持仓影响，交互项已包含在内。
+continuity_lifetime.csv 列示跨库复利和回撤，through 为 course 时统一截至 2025 年末，recent
+包含各地最新日期。边界证券按同日市值换算复权份额，持仓明细见 continuity_positions.csv。
+capacity_comparison.csv 检验大额账户的成交约束。origin 为 history 时从 2005 年连续运行，为
+course 时从 2018 年重开，之后都延续至 2026 年。original 保留原组合，bounded 在主名单内
+按可成交上下限分配，reserve 在主名单不足时允许原排名缓冲区补位。desired 为原策略仓位，
+realized 为第二次成交当日收盘的实际仓位，mean_abs_gap 为两者平均绝对差。
+capacity_paired.csv 每月从原连续账户相同的持仓和现金重放当次调仓，正的 gap_reduction
+表示偏差缩小。逐月差额不可复利。capacity_paired_months.csv 列示两次成交与当月末净值。
+capacity_uncertainty.csv 以连续 3、6、12 个月为块同步抽取沪深月份，并逐年剔除做对照。
+95% 区间逐项报告，未校正整个研究过程的试验次数。近期月份过少，不估算区间。
+以上仓位实验是观察历史后的探索，扣交易费，未计产品费和额外冲击成本。历史表现不能保证未来收益。
 """
 import argparse
 import json
@@ -104,6 +120,7 @@ def main() -> None:
     parser.add_argument("--benchmark-path", type=Path, help="可选的沪深 300 收盘价文件")
     parser.add_argument("--output-dir", type=Path, help="本地计算结果的保存目录")
     parser.add_argument("--core-only", action="store_true", help="仅回放默认规则的核心对照")
+    parser.add_argument("--capacity-stress", action="store_true", help="只检验起始资金与冲击成本")
     parser.add_argument("--with-figures", action="store_true")
     parser.add_argument("--legacy-limits", action="store_true")
     args = parser.parse_args()
@@ -111,6 +128,14 @@ def main() -> None:
     output = args.output_dir or project / ("results_legacy" if args.legacy_limits else "results")
     python = [sys.executable, "-B"]
     data = args.data_dir or project / "data"
+    if args.capacity_stress:
+        if args.core_only or args.legacy_limits or args.with_figures or args.config or args.benchmark_path:
+            parser.error("--capacity-stress is a separate fixed-calendar comparison")
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(code))
+        from capacity_stress import study as stress
+        stress(args.output_dir or project/"results_capacity", data)
+        return
     if args.config is None and args.data_dir is None and not args.legacy_limits:
         inputs = ["market.npz", "forward.npz", "transfer.npz", "auctions.npz", "followup.npz"]
         if not args.core_only:
@@ -148,7 +173,8 @@ def main() -> None:
         subprocess.run([*python, code / "liquidation.py", "check", output, data], check=True)
     if summary.get("history_input"):
         subprocess.run([*python, code / "history.py", "check", output, data / "history.npz", "--defer-audit"], check=True)
-        subprocess.run([*python, code / "risk.py", output, data], check=True)
+        for script in ("risk.py", "continuity.py", "capacity.py"):
+            subprocess.run([*python, code / script, output, data], check=True)
     subprocess.run([*python, code / "validate_results.py", "--results", output, "--data-dir", data], check=True)
     if args.with_figures:
         subprocess.run([*python, code / "figures.py", "--results", output,

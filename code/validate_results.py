@@ -167,7 +167,7 @@ def main():
     if summary.get("exit_input"):
         from liquidation import audit as audit_exits
         exits = audit_exits(root, summary["exit_input"], params)
-    history = budget_check = quote_check = None
+    history = budget_check = quote_check = continuity = capacity = None
     if summary.get("history_input"):
         from market_data import quote_audit
         quote_check = quote_audit(root, args.data_dir, params)
@@ -175,6 +175,10 @@ def main():
         history = audit_history(root, summary["history_input"], params, args.data_dir / "history.npz")
         from risk import audit as audit_budget
         budget_check = audit_budget(root, params, manifest["source_sha256"]["risk.py"])
+        from continuity import audit as audit_continuity
+        from capacity import audit as audit_capacity
+        continuity = audit_continuity(root, params, manifest["source_sha256"]["continuity.py"])
+        capacity = audit_capacity(root, params, manifest["source_sha256"]["capacity.py"])
     attribution = None
     if settlement:
         from attribution import audit as audit_attribution
@@ -258,6 +262,7 @@ def main():
     pd.DataFrame(risk).to_csv(root / "risk_episodes_and_beta.csv", index=False, encoding="utf-8-sig", float_format="%.12g")
     result = {"all_checks_passed": True, "execution": execution, "rotation": rotation,
               "transfer": transfer, "settlement": settlement, "followup": followup, "overview": overview, "impact": impact,
+              "continuity": continuity, "capacity": capacity,
               "suspensions": quote_check, "risk_budget": budget_check, "history": history, "exits": exits, "attribution": attribution, "independent_check_count": len(checks), "checks": checks,
               "paired_comparisons": stats, "risk_episodes": risk,
               "limits": ["Reconciles exported results; does not certify historical data vintages or actual exchange fills.",
@@ -310,6 +315,9 @@ def main():
     if history:
         print(f"Checked {history['paths']} historical paths, {history['rebalances']} rebalances. "
               "See history_comparison.csv for pre-2015 data and the warm-up overlap.")
+    if continuity and capacity:
+        print(f"Checked {continuity['segments']} starting states and {capacity['paths']} capacity paths. "
+              "See continuity_effects.csv, capacity_comparison.csv and capacity_paired.csv.")
     if budget_check:
         print(f"Reconciled {budget_check['paths']} risk paths, including {budget_check['reference_paths']} "
               "original paths. Compare risk_comparison.csv and risk_matched.csv.")
