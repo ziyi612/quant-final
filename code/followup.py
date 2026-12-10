@@ -22,7 +22,7 @@ from adaptive import Forecast, peer_score
 from continuation import readonly
 from market_data import describe
 from replication import summarize
-from settlement import STYLES, get_openings, replay, second_prices
+from settlement import STYLES, collect, get_openings, second_prices
 from transfer import START, extract_arrays, from_arrays, period_indices
 
 LOCK = "d97547cd1532d19bf96fda7b0a004a50e3a97d98"
@@ -116,7 +116,7 @@ def study(output: Path, data: Path, *, core_only=False):
     full = [s for s in r.build_signals(b, cfg, adv20=adv) if s.execute_index is not None]
     fixed = {spec["strategy"]: spec for spec in r.make_specs(cfg)}
     cluster = b.ipo == np.datetime64(CLUSTER)
-    metrics, paths, logs = [], [], []
+    metrics, paths, logs, ledger = [], [], [], ([], [])
     comparisons = ("as_observed",) if core_only else ("as_observed", "exclude_short_histories")
     schedules = ("next_open",) if core_only else ("next_open", "next_close")
     costs = (cfg["one_way_cost_bps"],) if core_only else (15, 50)
@@ -136,7 +136,10 @@ def study(output: Path, data: Path, *, core_only=False):
         def run(sample, cohort, end, spec, mode, initial=None):
             beginning = b.dates[cohort[0].execute_index]
             settings = dict(cfg, backtest_start=str(beginning.date()), backtest_end=end)
-            daily, trades, state = replay(b, cohort, forecasts, spec, settings, prices, mode, initial)
+            trace = (ledger if not core_only and coverage == "as_observed"
+                     and sample in ("carry", "cash") else None)
+            daily, trades, state = collect(trace, "sz", sample, b, cohort, forecasts, spec, settings, prices,
+                                           mode, initial)
             keys = {"coverage": coverage, "strategy": spec["strategy"], "sample": sample,
                     "execution": mode, "cost_bps": spec["cost_bps"]}
             short = sample in ("carry", "cash")
@@ -164,6 +167,8 @@ def study(output: Path, data: Path, *, core_only=False):
             (1+frame.loc[full, "total_return_after_product_fees"]) **
             (cfg["annual_trading_days"]/frame.loc[full, "observations"]) - 1)
         return frame
+    for kind, frames in zip(("attribution", "outside"), ledger):
+        r.save_csv(pd.concat(frames, ignore_index=True), output/f"followup_{kind}.csv")
     r.save_csv(frame, output/"followup_comparison.csv")
     r.save_csv(pd.concat(paths, ignore_index=True), output/"followup_daily.csv")
     r.save_csv(pd.concat(logs, ignore_index=True), output/"followup_rebalances.csv")

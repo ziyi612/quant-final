@@ -136,7 +136,7 @@ def match_buy(order, price, can_buy, fee):
     return filled, spent
 
 
-def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None):
+def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, opening_positions=None):
     """首日收盘只能用原现金买入。余单在次日开盘或收盘结算，两个交易日共用一次限额。"""
     import research as r
     from adaptive import trade_limits
@@ -162,6 +162,8 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None):
     daily, records = [], []
     for i in range(start, end):
         date = b.dates[i]
+        if opening_positions is not None:
+            opening_positions.append(units.copy())
         if i in schedule:
             signal = schedule[i]
             _, selected, weights, _, _ = r.allocation(signal, units > 0, spec, cfg, b, forecasts)
@@ -252,7 +254,21 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None):
     return pd.DataFrame(daily), pd.DataFrame(records), (units, cash)
 
 
-def study_market(root, path, market, *, core_only=False):
+def collect(ledger, market, sample, panel, cohort, forecasts, spec, cfg, prices, mode, initial):
+    """只为核心对照留存日初持仓。将份额复制后交给事后归因，不改变撮合过程。"""
+    from attribution import STYLES as ATTRIBUTED, attribute
+    trace = ([] if ledger is not None and spec["strategy"] in ATTRIBUTED
+             and mode == "next_open" and spec["cost_bps"] == 15 else None)
+    daily, trades, state = replay(panel, cohort, forecasts, spec, cfg, prices, mode, initial,
+                                  opening_positions=trace)
+    if trace is not None:
+        detail, outside = attribute(panel, cohort, forecasts, trace, daily)
+        for sink, frame in zip(ledger, (detail, outside)):
+            sink.append(frame.assign(market=market, sample=sample, strategy=spec["strategy"]))
+    return daily, trades, state
+
+
+def study_market(root, path, market, *, core_only=False, ledger=None):
     import research as r
     from adaptive import Forecast, peer_score
     from continuation import extend_bundle, read_extension
@@ -288,7 +304,7 @@ def study_market(root, path, market, *, core_only=False):
         start = panel.dates[signals[0].execute_index]
         end = "2017-12-31" if sample == "earlier" else str(panel.dates[-1].date())
         p = dict(cfg, backtest_start=str(start.date()), backtest_end=end)
-        daily, logs, state = replay(panel, signals, scores, spec, p, prices, mode, initial)
+        daily, logs, state = collect(ledger, market, sample, panel, signals, scores, spec, p, prices, mode, initial)
         keys = {"market": market, "sample": sample, "strategy": spec["strategy"],
                 "cost_bps": spec["cost_bps"], "execution": mode}
         short = sample in ("carry", "cash")
@@ -319,7 +335,10 @@ def study_market(root, path, market, *, core_only=False):
 
 def study(output, data, panel):
     from research import save_csv, write_json
-    results = [study_market(data, panel, market) for market in ("sh", "sz")]
+    ledger = ([], [])
+    results = [study_market(data, panel, market, ledger=ledger) for market in ("sh", "sz")]
+    for kind, frames in zip(("attribution", "outside"), ledger):
+        save_csv(pd.concat(frames, ignore_index=True), output/f"settlement_{kind}.csv")
     for key, values in zip(("comparison", "daily", "rebalances"), zip(*results)):
         save_csv(pd.concat(values, ignore_index=True), output / f"settlement_{key}.csv")
     write_json(output/"settlement.json", {

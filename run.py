@@ -24,6 +24,13 @@ close_target 用成交收盘价定金额，signal_units 用前一日份额并允
 卖出再按可用资金下收盘买单。默认还以同样的规则检验深市主板，见 transfer_comparison.csv。
 settlement_comparison.csv 另列现金到账后再下单的两日成交检验，next_open 在第二个交易日开盘补买，
 next_close 在收盘补买。settlement_decomposition.csv 以四组对照分解选股和仓位的收益差异。
+attribution_summary.csv 按日初实有持仓做逐日截面回归，分解各区间、自然年和最大回撤。
+peer_increment 是剔除四个原有风格后的评分贡献。补买日内盈亏、交易费及截面外持仓单列。
+各项按日初净值连接，合计为扣交易费后、扣产品费前的区间累计收益。详见 settlement_attribution.csv
+和 followup_attribution.csv。每日回归系数用于事后解释，不参与选股。
+outside_contributions.csv 逐股列出当月不再合格但尚未卖完的旧仓对区间收益的贡献。首日和
+此后贡献合计为该股截面外损益。no_capacity_pnl 统计缺少完整成交额窗口时的子集，不能重复相加。
+这些股票的日初权重可能因涨跌或卖出限制超过单股目标上限。
 settlement_uncertainty.csv 和 transfer_uncertainty.csv 对沪深同一时段同步抽样，保留共同市场波动。
 settlement_rolling.csv 逐月滚动比较连续 36 个月，窗口彼此重叠。settlement_omit_year.csv
 从已有收益路径中依次剔除一年，用于检查单一年份的影响，期间不重新拟合或重置仓位。

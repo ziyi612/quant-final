@@ -161,6 +161,10 @@ def main():
         from followup import audit
         followup = audit(root, summary["followup_input"], params)
     overview = study_overview(root, params) if followup else None
+    attribution = None
+    if settlement:
+        from attribution import audit as audit_attribution
+        attribution = audit_attribution(root, followup)
     paired_evidence(daily, annual, root)
     checks = []
     for strategy, d in daily.groupby("strategy", sort=False):
@@ -240,7 +244,7 @@ def main():
     pd.DataFrame(risk).to_csv(root / "risk_episodes_and_beta.csv", index=False, encoding="utf-8-sig", float_format="%.12g")
     result = {"all_checks_passed": True, "execution": execution, "rotation": rotation,
               "transfer": transfer, "settlement": settlement, "followup": followup, "overview": overview, "impact": impact,
-              "independent_check_count": len(checks), "checks": checks,
+              "attribution": attribution, "independent_check_count": len(checks), "checks": checks,
               "paired_comparisons": stats, "risk_episodes": risk,
               "limits": ["Reconciles exported results; does not certify historical data vintages or actual exchange fills.",
                          "HAC intervals describe this fixed historical comparison; model family and signal choices were not preregistered before the historical data existed."]}

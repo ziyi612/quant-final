@@ -17,6 +17,63 @@ from market_data import Bundle
 from settlement import Impact, match_buy, replay, reserve_buy
 
 
+class AttributionTests(unittest.TestCase):
+    def test_peer_premium_is_incremental_to_original_factors(self):
+        from attribution import FACTORS, factor_fit
+        x = np.linalg.qr(np.column_stack((np.ones(14), np.random.default_rng(3).normal(size=(14, 6)))))[0]
+        z, extra = x[:, 1:5], x[:, 5]
+        weights = np.arange(14)/140.
+        score = 5 + z @ [1., -2., .5, .1] + extra
+        beta = np.array([.01, -.03, .04, .08, .05, .07])
+        residual = .02*x[:, 6]
+        realized = beta[0]+z @ beta[1:5]+extra*beta[5]+residual
+        row = factor_fit(z, score, realized, weights)
+        np.testing.assert_allclose([row["premium_"+k] for k in FACTORS], beta, atol=1e-12)
+        self.assertAlmostEqual(row["stock_residual"], weights @ residual)
+        self.assertAlmostEqual(row["peer_increment"], (weights @ extra)*beta[-1])
+        with self.assertRaisesRegex(ValueError, "full-rank"):
+            factor_fit(z, z[:, 0], realized, weights)
+
+    def test_attribution_uses_prior_units_and_keeps_outside_writeoffs(self):
+        from attribution import PARTS, attribute
+        rng = np.random.default_rng(5)
+        dates = pd.to_datetime(["2021-12-31", "2022-01-04"])
+        ended = np.full(9, np.datetime64("NaT"), dtype="datetime64[D]")
+        ended[-1] = np.datetime64("2022-01-04")
+        marks = np.ones((2, 9))
+        marks[1, 0] = 1.1
+        b = SimpleNamespace(dates=dates, out=ended, marks=marks, codes=np.arange(9))
+        s = SimpleNamespace(index=0, execute_index=1, date=dates[0], eligible=np.arange(9)<8,
+                            z=rng.normal(size=(9, 4)), adv=np.r_[np.ones(8), np.nan])
+        scores = {0: SimpleNamespace(scores={"peer5": rng.normal(size=9)})}
+        held = np.r_[.5, np.zeros(7), .2]
+        day = pd.DataFrame([dict(date=dates[1], prior=1., cash_before=.3, trading_cost=.001,
+                                 intraday=0., return_net=-.151)])
+        frame, details = attribute(b, [s], scores, [held], day)
+        self.assertAlmostEqual(frame.iloc[0][list(PARTS)].sum(), -.151)
+        self.assertAlmostEqual(frame.outside_universe.iat[0], -.2)
+        self.assertAlmostEqual(details.pnl_on_initial_nav.iat[0], -.2)
+        self.assertTrue(details.no_adv_capacity.iat[0])
+        with self.assertRaisesRegex(ArithmeticError, "Attribution"):
+            attribute(b, [s], scores, [held], day.assign(return_net=.049))
+
+    def test_compound_attribution_and_drawdown_cover_correct_days(self):
+        from attribution import intervals, link
+        r = np.array([.1, -.2, -.1, .15])
+        parts = np.column_stack((r+.01, np.full(4, -.01)))
+        periods = dict(intervals(pd.bdate_range("2023-12-29", periods=4), r))
+        np.testing.assert_array_equal(periods["maximum_drawdown"], [1, 2])
+        np.testing.assert_array_equal(periods["2023"], [0])
+        np.testing.assert_array_equal(periods["2024"], [1, 2, 3])
+        linked = link(parts, r)
+        self.assertAlmostEqual(linked.sum(), 1.1*.8*.9*1.15-1)
+        self.assertAlmostEqual(linked[1], -.01*(1+1.1+1.1*.8+1.1*.8*.9))
+        with self.assertRaises(ArithmeticError):
+            link(parts[:, :1], r)
+        flat = dict(intervals(pd.bdate_range("2023-12-29", periods=4), np.zeros(4)))
+        self.assertNotIn("maximum_drawdown", flat)
+
+
 class SettlementTests(unittest.TestCase):
     def test_reservation_fixes_quantities_and_never_recycles_a_rejection(self):
         want = np.array([2., 1.])
