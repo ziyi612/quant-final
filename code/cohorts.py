@@ -59,7 +59,7 @@ def account(inputs, spec, policy, year=None):
     return summarize(d, t, cfg, "long"), d.set_index("date").return_net
 
 
-def replay_period(inputs, spec, policy, start, stop):
+def replay_period(inputs, spec, policy, start, stop, *, exposure_by_date=None):
     """交易日期决定归属月份。只在区间起点初始化账户，日账和调仓表供独立归因。"""
     months = pd.period_range(start, stop, freq="M")
     initial, previous = None, None
@@ -76,7 +76,14 @@ def replay_period(inputs, spec, policy, start, stop):
         cfg = dict(r.DEFAULT_CONFIG, initial_capital_rmb=spec["initial_capital"],
                    backtest_start=str(b.dates[selected[0].execute_index].date()),
                    backtest_end=min(stop, str(b.dates[-1].date())))
-        d, t, initial = run_window(b, selected, forecasts, prices, spec, cfg, policy, initial)
+        local_spec = spec
+        if exposure_by_date is not None:
+            # 两个行情库可能使用同一个行号表示不同的交易日。按日期查找，限于本段再换回行号。
+            if spec["risk_budget"] != "confirmed":
+                raise ValueError("Dated weights need the confirmed breadth rule")
+            budgets = {s.index: exposure_by_date[s.date] for s in selected}
+            local_spec = dict(spec, confirmed_exposure=budgets)
+        d, t, initial = run_window(b, selected, forecasts, prices, local_spec, cfg, policy, initial)
         days.append(d)
         trades.append(t)
         previous = b

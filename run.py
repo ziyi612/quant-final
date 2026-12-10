@@ -8,6 +8,7 @@
 """沪深多因子回测。安装上列依赖后在项目根目录运行 python run.py，无需联网获取行情。
 
 python run.py --core-only         只复算沪深核心对照，输出 results_core/study_overview.csv
+python run.py --generalization    对比六种选股和仓位组合，按不同年份建仓，见 results_generalization/overview.csv
 python run.py --capacity-stress   仅复算 180 组规模和冲击情景，输出 results_capacity/capacity_stress_comparison.csv
 python code/cohorts.py            比较不同建仓年份和剔除单年的结果
 python code/turnover.py           检验降低换手的交易方法，分解仓位、持股、补买和费用影响
@@ -127,6 +128,7 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, help="本地计算结果的保存目录")
     parser.add_argument("--core-only", action="store_true", help="仅回放默认规则的核心对照")
     parser.add_argument("--capacity-stress", action="store_true", help="只检验起始资金与冲击成本")
+    parser.add_argument("--generalization", action="store_true", help="在三个股票池逐年重开账户，分解选股与仓位贡献")
     parser.add_argument("--with-figures", action="store_true")
     parser.add_argument("--legacy-limits", action="store_true")
     args = parser.parse_args()
@@ -134,6 +136,15 @@ def main() -> None:
     output = args.output_dir or project / ("results_legacy" if args.legacy_limits else "results")
     python = [sys.executable, "-B"]
     data = args.data_dir or project / "data"
+    if args.generalization:
+        if (args.core_only or args.capacity_stress or args.legacy_limits or args.with_figures
+                or args.config or args.benchmark_path):
+            parser.error("--generalization uses fixed inputs and calendar rules")
+        sys.dont_write_bytecode = True
+        sys.path.insert(0, str(code))
+        from generalization import study
+        study(data, args.output_dir or project/"results_generalization")
+        return
     if args.capacity_stress:
         if args.core_only or args.legacy_limits or args.with_figures or args.config or args.benchmark_path:
             parser.error("--capacity-stress is a separate fixed-calendar comparison")
