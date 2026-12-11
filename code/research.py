@@ -147,7 +147,8 @@ def signal_from_raw(bundle: Bundle, i: int, raw: np.ndarray, adv: np.ndarray,
                   eligible, z, adv, raw, volatility)
 
 
-def build_signals(bundle: Bundle, cfg: dict, *, adv20: pd.DataFrame | None = None) -> list[Signal]:
+def build_signals(bundle: Bundle, cfg: dict, *, adv20: pd.DataFrame | None = None,
+                  signal_indices: np.ndarray | None = None) -> list[Signal]:
     f, p = bundle.frames, bundle.adjusted
     ret = p.pct_change(fill_method=None)
     momentum = p.shift(cfg["momentum_short_skip"]) / p.shift(cfg["history_window"]) - 1
@@ -161,7 +162,12 @@ def build_signals(bundle: Bundle, cfg: dict, *, adv20: pd.DataFrame | None = Non
         adv = adv20
     history = f["close"].rolling(cfg["history_window"], min_periods=1).count()
     idx = bundle.dates
-    signal_indices = month_ends(idx)
+    if signal_indices is None:
+        signal_indices = month_ends(idx)
+    elif (signal_indices.ndim != 1 or not np.issubdtype(signal_indices.dtype, np.signedinteger)
+          or not len(signal_indices) or signal_indices[0] < 0 or signal_indices[-1] >= len(idx)-1
+          or (np.diff(signal_indices) <= 0).any()):
+        raise ValueError("Invalid signal dates")
     first_signal_month = (pd.Timestamp(cfg["backtest_start"]) - pd.offsets.MonthEnd(1)).to_period("M")
     result = []
     for i in signal_indices:
@@ -250,10 +256,14 @@ def inverse_volatility_weights(volatility: np.ndarray, cap: float) -> np.ndarray
 
 
 def allocation(signal: Signal, held: np.ndarray, spec: dict, cfg: dict,
-               bundle: Bundle, forecasts: dict) -> tuple:
+               bundle: Bundle, forecasts: dict, *, nav=None) -> tuple:
     model = spec["model"]
     score = (forecasts[signal.index].scores[model] if model else
              np.nan_to_num(signal.z, nan=0) @ spec["weights"])
+    dynamic = None
+    if spec.get("capacity_blend", False):
+        from pressure import retain
+        score, dynamic = retain(signal, held, forecasts, spec, cfg, nav)
     selected = ranked_selection(score, signal.eligible, held, spec["holdings"], spec["buffer"])
     if spec["allocation"] == "inverse_volatility":
         weights = inverse_volatility_weights(signal.volatility[selected], cfg["inverse_volatility_weight_cap"])
@@ -264,7 +274,7 @@ def allocation(signal: Signal, held: np.ndarray, spec: dict, cfg: dict,
         _, exposure = market_breadth(bundle, signal)
         weights = weights * exposure
     elif spec["risk_budget"] in ("confirmed", "regime"):
-        exposure = float(spec["confirmed_exposure"][signal.index])
+        exposure = dynamic if dynamic is not None else float(spec["confirmed_exposure"][signal.index])
         floor = .25 if spec["risk_budget"] == "regime" else .5
         if not floor <= exposure <= 1.:
             raise ValueError("Invalid breadth position")

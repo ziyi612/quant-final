@@ -26,7 +26,14 @@ START = "2016-02-01"
 PREFIXES = ("000", "001", "002", "003")
 
 
-def period_indices(dates, start=START):
+def period_indices(dates, start=START, *, signal_indices=None):
+    if signal_indices is not None:
+        ix = np.asarray(signal_indices)
+        if (ix.ndim != 1 or not np.issubdtype(ix.dtype, np.signedinteger) or not len(ix)
+                or ix[0] < 0 or ix[-1] >= len(dates)-2 or (np.diff(ix) < 3).any()
+                or dates[ix[0]+1] < pd.Timestamp(start)):
+            raise ValueError("Invalid signal or two-session execution schedule")
+        return ix, ix+1
     ends = month_ends(dates)
     signals = ends[:-1][dates[ends[:-1]+1] >= pd.Timestamp(start)]
     return signals, signals+1
@@ -40,9 +47,9 @@ def pack(bars: Path, financial: Path, market: Path, destination: Path):
     np.savez_compressed(destination, **arrays)
 
 
-def extract_arrays(bars, financial, dates, symbols=None, *, market="sz", start=START):
+def extract_arrays(bars, financial, dates, symbols=None, *, market="sz", start=START, signal_indices=None):
     lower, upper = (dates[k].strftime("%Y-%m-%d") for k in (0, -1))
-    signal, execution = period_indices(dates, start)
+    signal, execution = period_indices(dates, start, signal_indices=signal_indices)
     calendar = {d.strftime("%Y-%m-%d"): i for i, d in enumerate(dates)}
     with closing(readonly(bars)) as db, closing(readonly(financial)) as fin:
         if market not in ("sh", "sz"):
@@ -137,10 +144,10 @@ def load_panel(path: Path, market: Path):
     return from_arrays(x, calendar, index, path)
 
 
-def from_arrays(x, calendar, index, path, *, market="sz", start=START, chinext=False):
+def from_arrays(x, calendar, index, path, *, market="sz", start=START, chinext=False, signal_indices=None):
     codes = x["codes"]
     dates = pd.DatetimeIndex(calendar, name="date")
-    signals, executions = period_indices(dates, start)
+    signals, executions = period_indices(dates, start, signal_indices=signal_indices)
     prefixes = {"sz": PREFIXES, "sh": ("600", "601", "603", "605")}[market]
     if chinext:
         if market != "sz":

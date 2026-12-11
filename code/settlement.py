@@ -182,7 +182,7 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
         if i in schedule:
             signal = schedule[i]
             upper = ceilings[int(date >= REFORM)]
-            _, selected, weights, _, _ = r.allocation(signal, units > 0, spec, cfg, b, forecasts)
+            _, selected, weights, _, _ = r.allocation(signal, units > 0, spec, cfg, b, forecasts, nav=previous)
             limits = trade_limits(signal.adv, spec["initial_capital"], cfg["capacity_participation"])
             target = np.zeros_like(units)
             target[selected] = weights

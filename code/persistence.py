@@ -91,9 +91,9 @@ def growth_panel(data, path=None):
     return b, adv, growth_auctions(x, pd.DatetimeIndex(calendar))
 
 
-def growth_auctions(x, days, *, start=START):
+def growth_auctions(x, days, *, start=START, signal_indices=None):
     """原样本与后续检验共用同一批历史开盘记录。"""
-    _, first = period_indices(days, start)
+    _, first = period_indices(days, start, signal_indices=signal_indices)
     values, status = x["second_open"], x["second_status"]
     if (len(first) == 0 or first[-1]+1 >= len(days) or not np.array_equal(
             days[first].to_period("M"), days[first+1].to_period("M"))
