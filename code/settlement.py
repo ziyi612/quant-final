@@ -109,6 +109,21 @@ class ReservedBuy:
     reserve: float
 
 
+def available_for_buys(units, marks, cash, target_weight):
+    """按已知价格计算尚可投入的现金，保留旧仓，不预支卖出回款。
+
+    若股票现值为 V，净值为 N，买入金额及费用之和不超过 wN−V，则按该组标价
+    买入后 V+金额 ≤ w(N−费用)。成交前的价格变化和未卖出的超额旧仓仍可造成偏差。
+    """
+    if (units.shape != marks.shape or units.ndim != 1 or not 0 <= target_weight <= 1+1e-10
+            or not np.isfinite(cash) or cash < -1e-12 or not np.isfinite(units).all()
+            or not np.isfinite(marks).all() or (units < 0).any() or (marks < 0).any()
+            or ((units > 0) & (marks == 0)).any()):
+        raise ValueError("Invalid current position or cash budget")
+    value = float(units @ marks)
+    return max(0., min(cash, target_weight*(value+cash)-value))
+
+
 def reserve_buy(request, ceiling, cash, remaining, fee, impact=None):
     """委托数量只依赖上次收盘后已知的目标、价格上界、参与限额和现金。"""
     if (cash < -1e-12 or fee < 0 or (remaining < -1e-12).any()
@@ -177,7 +192,9 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
             exposed = (orders.buy > 0) | (orders.sell > 0)
             impact = (Impact.build(np.where(exposed, signal.volatility, 0.), limits, cfg["capacity_participation"], coefficient)
                       if coefficient else None)
-            first_buy = reserve_buy(orders.buy, orders.ceiling, cash, limits, fee, impact)
+            limit_buys = spec.get("cash_headroom", False)
+            budget = available_for_buys(units, b.marks[i-1], cash, target.sum()) if limit_buys else cash
+            first_buy = reserve_buy(orders.buy, orders.ceiling, budget, limits, fee, impact)
             sell_order = np.minimum(orders.sell, np.divide(limits, orders.ceiling,
                                     out=np.zeros_like(units), where=orders.ceiling > 0))
             base_nav = previous
@@ -202,7 +219,8 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
             notional1 = paid1+proceeds
             remaining = np.maximum(orders.buy-accepted, 0.)
             next_upper = ceilings[int(b.dates[i+1] >= REFORM)]
-            second_buy = reserve_buy(remaining, mark*next_upper, cash, limits-notional1, fee, impact)
+            budget = available_for_buys(units, mark, cash, target.sum()) if limit_buys else cash
+            second_buy = reserve_buy(remaining, mark*next_upper, budget, limits-notional1, fee, impact)
             if target_rule is not None:
                 second_buy = target_rule.after_close(units, mark, cash, second_buy, fee)
         elif i-1 in schedule:

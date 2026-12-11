@@ -15,6 +15,7 @@ overview.csv 比较三种方案。两个 effect 是对先改选股和先改仓�
 accounts.csv 包含六种组合，交易费已扣，另扣管理费和托管费的结果见 after_product_fees。
 orders.csv 为两次实际成交的月账。signals.csv 为两组股票的月末投票、目标仓位和风格系数。
 历史、课程期、年初重开和延续建仓的日历见 generalization.py，2026 年仅比较累计收益。
+positive_month_share 只统计完整月份，2026 年 6 月初的两个交易日仍计入收益和费用。
 launches.csv 汇总三年建仓窗口，同市场同余数组内不重叠。intervals.csv 同步抽取连续月块，
 区间覆盖本表内三市场、两费率、五种改变的年化对数收益差，不涵盖此前探索过的其他策略。
 stress.csv 在 2018 至 2025 年分别重算按代码哈希拆分的两个股票池和资金规模、冲击情景。
@@ -130,11 +131,15 @@ def account(d, t, short):
     row = metrics(d, t, cfg, short)
     rate = (cfg["management_fee_annual"]+cfg["custody_fee_annual"])/g.ANNUAL
     net = (1+row["total_return"])*(1-rate)**len(d)
+    months = d.groupby(d.date.dt.to_period("M"))
+    positive = months.nav.last() > months.prior.first()
+    if short and d.date.iat[-1] == pd.Timestamp(END):
+        positive = positive.iloc[:-1]
+    if not len(positive):
+        raise ValueError("Monthly hit rate requires a full month")
     row.update(measure="total_return" if short else "annualized_return",
                after_product_fees=net**(1 if short else g.ANNUAL/len(d))-1,
-               worst_5pct_loss=loss_tail(d.return_net), positive_month_share=(
-                   d.groupby(d.date.dt.to_period("M")).nav.last().to_numpy()
-                   > d.groupby(d.date.dt.to_period("M")).prior.first().to_numpy()).mean())
+               worst_5pct_loss=loss_tail(d.return_net), positive_month_share=positive.mean())
     return row
 
 

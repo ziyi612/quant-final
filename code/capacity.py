@@ -248,9 +248,10 @@ class Adjust:
         return order
 
 
-def run_window(panel, signals, forecasts, prices, spec, cfg, policy, state=None, trace=None):
+def run_window(panel, signals, forecasts, prices, spec, cfg, policy, state=None, trace=None, *,
+               mode="next_open"):
     rule = Adjust(spec, cfg, forecasts, policy, panel.codes)
-    d, t, end = replay(panel, signals, forecasts, spec, cfg, prices, "next_open", state,
+    d, t, end = replay(panel, signals, forecasts, spec, cfg, prices, mode, state,
                        target_rule=rule, opening_positions=trace)
     audit = pd.DataFrame(rule.log)
     if not audit.signal_date.equals(t.signal_date):

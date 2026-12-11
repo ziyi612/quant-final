@@ -79,7 +79,7 @@ def replay_period(inputs, spec, policy, start, stop, *, exposure_by_date=None):
         local_spec = spec
         if exposure_by_date is not None:
             # 两个行情库可能使用同一个行号表示不同的交易日。按日期查找，限于本段再换回行号。
-            if spec["risk_budget"] != "confirmed":
+            if spec["risk_budget"] not in ("confirmed", "regime"):
                 raise ValueError("Dated weights need the confirmed breadth rule")
             budgets = {s.index: exposure_by_date[s.date] for s in selected}
             local_spec = dict(spec, confirmed_exposure=budgets)

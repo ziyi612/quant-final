@@ -192,13 +192,15 @@ def launch_summary(overview):
     return pd.DataFrame(rows)
 
 
-def validate_accounts(overview, accounts, orders, arms):
+def validate_accounts(overview, accounts, orders, arms, *, extra_samples=None):
     """按实际成交和交易费复算月账，核对跨期移交与各组的比较范围。"""
     expected = set()
     for m, fee in product(p.MARKETS, h.COSTS):
         for name, start, end in schedules(m):
             expected.add((m, fee, name, int(start[:4])))
         expected.add((m, fee, "carry", 2026))
+    if extra_samples:
+        expected.update(extra_samples)
     summary = overview.set_index(KEYS)
     keys = KEYS+["score", "exposure"]
     stats = accounts.set_index(keys)
@@ -217,6 +219,10 @@ def validate_accounts(overview, accounts, orders, arms):
     counts = {"history": 251, "earlier": 23, "course": 96, "launch": 36, "cash": 6, "carry": 6}
     cfg = r.DEFAULT_CONFIG
     rate = (cfg["management_fee_annual"]+cfg["custody_fee_annual"])/ANNUAL
+    if extra_samples:
+        for (_, _, sample, _), months in extra_samples.items():
+            if counts.setdefault(sample, months) != months:
+                raise ValueError("Inconsistent number of months for additional sample")
     calendars = {}
     for key, t in logs.items():
         m, fee, label, year, score, exposure = key

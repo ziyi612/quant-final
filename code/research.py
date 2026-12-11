@@ -263,11 +263,14 @@ def allocation(signal: Signal, held: np.ndarray, spec: dict, cfg: dict,
     if spec["risk_budget"] == "breadth":
         _, exposure = market_breadth(bundle, signal)
         weights = weights * exposure
-    elif spec["risk_budget"] == "confirmed":
+    elif spec["risk_budget"] in ("confirmed", "regime"):
         exposure = float(spec["confirmed_exposure"][signal.index])
-        if not 0.5 <= exposure <= 1.:
+        floor = .25 if spec["risk_budget"] == "regime" else .5
+        if not floor <= exposure <= 1.:
             raise ValueError("Invalid breadth position")
         if spec.get("square_breadth", False):
+            if spec["risk_budget"] == "regime":
+                raise ValueError("Regime budget already includes the cash decision")
             exposure = exposure**2
         weights = weights * exposure
     elif spec["risk_budget"]:
