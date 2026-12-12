@@ -28,7 +28,8 @@ COSTS = ps.h.COSTS
 MARKETS = ps.p.MARKETS
 
 
-def account(panels, q, arm, fee, start, end, *, severe=False, foreign=False, strict=False, shifted=False):
+def account(panels, q, arm, fee, start, end, *, severe=False, foreign=False, strict=False,
+            shifted=False, buy_policy=None):
     """每组都重新建仓。交接仅换算份额，先前的持仓和现金完整保留。"""
     if (arm not in ARMS+EXTRA or fee not in COSTS or (severe and (foreign or shifted))
             or (strict and not foreign) or (shifted and foreign)):
@@ -71,7 +72,7 @@ def account(panels, q, arm, fee, start, end, *, severe=False, foreign=False, str
         budget = Budget(actions, cfg["inverse_volatility_weight_cap"], use_weights=arm in (TRIAL, "size_only"),
                         use_plan=arm in (TRIAL, "orders_only"))
         mode = "next_close" if foreign or severe else "next_open"
-        d, t, state = replay(b, ss, fs, spec, cfg, px, mode, state, target_rule=budget)
+        d, t, state = replay(b, ss, fs, spec, cfg, px, mode, state, target_rule=budget, buy_policy=buy_policy)
         audit = pd.DataFrame(budget.log)
         if (not audit.signal_date.equals(t.signal_date) or not np.array_equal(t.signal_date, [s.date for s in ss])
                 or not np.array_equal(t.date, [b.dates[s.index+1] for s in ss])

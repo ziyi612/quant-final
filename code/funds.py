@@ -109,7 +109,7 @@ def append(panel, series):
     """股票内的排名、仓位和留仓规则保持不变。基金不进入股票候选池。"""
     b, ss, mid, fs, px = panel
     f = series.align(b.dates)
-    codes = np.array([name+".SH" for name in CODES])
+    codes = np.asarray(getattr(series, "symbols", [name+".SH" for name in CODES]))
     if np.intersect1d(codes, b.codes).size:
         raise ValueError("Duplicate instrument")
     frames = dict(b.frames)

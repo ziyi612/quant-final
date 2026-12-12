@@ -151,7 +151,8 @@ def match_buy(order, price, can_buy, fee):
     return filled, spent
 
 
-def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, opening_positions=None, target_rule=None):
+def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, opening_positions=None, target_rule=None,
+           buy_policy=None):
     """首日收盘只能用原现金买入。余单在次日开盘或收盘结算，两个交易日共用一次限额。"""
     import research as r
     from adaptive import trade_limits
@@ -194,7 +195,9 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
                       if coefficient else None)
             limit_buys = spec.get("cash_headroom", False)
             budget = available_for_buys(units, b.marks[i-1], cash, target.sum()) if limit_buys else cash
-            first_buy = reserve_buy(orders.buy, orders.ceiling, budget, limits, fee, impact)
+            args = (orders.buy, orders.ceiling, budget, limits, fee, impact)
+            first_buy = (reserve_buy(*args) if buy_policy is None else
+                         buy_policy(*args, mark=b.marks[i-1], volatility=signal.volatility, second=False))
             sell_order = np.minimum(orders.sell, np.divide(limits, orders.ceiling,
                                     out=np.zeros_like(units), where=orders.ceiling > 0))
             base_nav = previous
@@ -223,7 +226,9 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
             remaining = np.maximum(orders.buy-accepted, 0.)
             next_upper = ceilings[int(b.dates[i+1] >= REFORM)]
             budget = available_for_buys(units, mark, cash, target.sum()) if limit_buys else cash
-            second_buy = reserve_buy(remaining, mark*next_upper, budget, limits-notional1, fee, impact)
+            args = (remaining, mark*next_upper, budget, limits-notional1, fee, impact)
+            second_buy = (reserve_buy(*args) if buy_policy is None else
+                          buy_policy(*args, mark=mark, volatility=signal.volatility, second=True))
             if target_rule is not None:
                 second_buy = target_rule.after_close(units, mark, cash, second_buy, fee)
         elif i-1 in schedule:

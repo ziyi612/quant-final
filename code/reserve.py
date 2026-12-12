@@ -125,7 +125,8 @@ def add_income(d, t):
         raise ArithmeticError("Unbalanced cash or income ledger")
 
 
-def simulate(prepared, q, rule, fee, start, end, *, severe=False, shifted=False):
+def simulate(prepared, q, rule, fee, start, end, *, severe=False, shifted=False,
+             allocator=FundOrders, buy_policy=None):
     capital = 300_000_000 if severe else 100_000_000
     part = .025 if severe else .05
     spec, _, by = breadth.settings("ordered", fee, q)
@@ -142,9 +143,9 @@ def simulate(prepared, q, rule, fee, start, end, *, severe=False, shifted=False)
         cfg = dict(ps.r.DEFAULT_CONFIG, initial_capital_rmb=capital, capacity_participation=part,
                    backtest_start=str(b.dates[ss[0].index+1].date()), backtest_end=min(end, str(b.dates[-1].date())))
         spec["confirmed_exposure"] = {s.index: by[s.date] for s in ss}
-        policy, track = FundOrders(strength[fee], rule), Book()
+        policy, track = allocator(strength[fee], rule), Book()
         d, t, state = replay(b, ss, fs, spec, cfg, px, "next_close" if severe else "next_open",
-                             state, opening_positions=track, target_rule=policy)
+                             state, opening_positions=track, target_rule=policy, buy_policy=buy_policy)
         ix = f.dates.get_indexer(d.date)
         opening = np.asarray(track.units)
         close = np.vstack([opening[1:], state[0][-2:]])
