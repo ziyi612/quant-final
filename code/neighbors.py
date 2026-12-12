@@ -51,11 +51,12 @@ def archived(data):
     return [pair], pd.concat([q, added], verify_integrity=True).sort_index()
 
 
-def enrich(panels, stats):
+def enrich(panels, stats, *, all_signals=False):
     """仅改入选打分，重新计算可买比例、留仓、选股及实际仓位。不改动参照账户。"""
     result, rows = [], []
     for b, main, mid, fs, px in panels:
-        chosen = im.routine(main, mid, stats.ordered.to_dict())
+        # 仓位规则会改变触发日期，须提前给所有候选观察点打分。
+        chosen = [*main, *mid] if all_signals else im.routine(main, mid, stats.ordered.to_dict())
         scores = {}
         for s in chosen:
             i = s.index

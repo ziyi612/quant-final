@@ -8,6 +8,7 @@
 """沪深多因子回测。安装上列依赖后在项目根目录运行 python run.py，无需联网获取行情。
 
 python run.py --core-only         只复算沪深核心对照，输出 results_core/study_overview.csv
+python run.py --ownership         复验不同持有期浮盈比例和仓位恢复，见 results_ownership/validation.json
 python run.py --dollars           复验美元账户、两组基金与交易压力，见 results_dollars/validation.json
 python run.py --priority          复验股票优先买入、波动限价、ETF 退出额度及替代品种，见 results_priority/validation.json
 python run.py --reserve           复验股票与黄金、国债基金的联合交易，见 results_reserve/validation.json
@@ -140,6 +141,7 @@ def main() -> None:
     parser.add_argument("--capacity-stress", action="store_true", help="只检验起始资金与冲击成本")
     parser.add_argument("--generalization", action="store_true", help="在三个股票池逐年重开账户，分解选股与仓位贡献")
     parser.add_argument("--stability", action="store_true", help="比较风格权重、尾部损失和交易成本")
+    parser.add_argument("--ownership", action="store_true", help="按不同持有期的估算盈亏调整仓位")
     parser.add_argument("--dollars", action="store_true", help="在两个互补美股池和合并股票池复验五种组合")
     parser.add_argument("--priority", action="store_true", help="验证股票优先、每次限价和基金可卖额")
     parser.add_argument("--reserve", action="store_true", help="对照留现金、固定比例和按风险分配黄金与国债基金")
@@ -156,7 +158,7 @@ def main() -> None:
     output = args.output_dir or project / ("results_legacy" if args.legacy_limits else "results")
     python = [sys.executable, "-B"]
     data = args.data_dir or project / "data"
-    experiments = (args.breadth, args.intramonth, args.neighbors, args.inventory, args.reserve, args.priority, args.dollars)
+    experiments = (args.breadth, args.intramonth, args.neighbors, args.inventory, args.reserve, args.priority, args.dollars, args.ownership)
     if any(experiments):
         if (sum(experiments) > 1 or args.pressure or args.regime
                 or args.stability or args.generalization or args.core_only
@@ -164,7 +166,10 @@ def main() -> None:
             parser.error("Choose one study with its fixed comparison settings")
         sys.dont_write_bytecode = True
         sys.path.insert(0, str(code))
-        if args.dollars:
+        if args.ownership:
+            from ownership_study import study
+            study(data, args.output_dir or project/"results_ownership")
+        elif args.dollars:
             from dollar_study import study
             study(data, args.output_dir or project/"results_dollars")
         elif args.priority:
