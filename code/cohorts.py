@@ -59,7 +59,7 @@ def account(inputs, spec, policy, year=None):
     return summarize(d, t, cfg, "long"), d.set_index("date").return_net
 
 
-def replay_period(inputs, spec, policy, start, stop, *, exposure_by_date=None):
+def replay_period(inputs, spec, policy, start, stop, *, exposure_by_date=None, trace=None):
     """交易日期决定归属月份。只在区间起点初始化账户，日账和调仓表供独立归因。"""
     months = pd.period_range(start, stop, freq="M")
     initial, previous = None, None
@@ -83,7 +83,8 @@ def replay_period(inputs, spec, policy, start, stop, *, exposure_by_date=None):
                 raise ValueError("Dated weights need the confirmed breadth rule")
             budgets = {s.index: exposure_by_date[s.date] for s in selected}
             local_spec = dict(spec, confirmed_exposure=budgets)
-        d, t, initial = run_window(b, selected, forecasts, prices, local_spec, cfg, policy, initial)
+        record = {} if trace is None else {"trace": trace}
+        d, t, initial = run_window(b, selected, forecasts, prices, local_spec, cfg, policy, initial, **record)
         days.append(d)
         trades.append(t)
         previous = b

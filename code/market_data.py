@@ -48,12 +48,20 @@ def wide_bands(codes):
     return star, star | (growth & ~old_exit), old_exit
 
 
+def auction_bands(codes):
+    """兼容原有三列沪深接口。新撮合另取一列北交所标志。"""
+    return (*wide_bands(codes), np.char.endswith(codes, ".BJ"))
+
+
 def price_limits(bands, day, st, cfg):
     """沿用日线涨跌停代理。改革后创业板风险警示股也用宽限幅，过渡期例外仍按 10%。"""
     after = int(day >= REFORM)
     narrow = st & ~bands[2] if after else st
-    return np.where(bands[after], cfg["star_limit_proxy"],
-                    np.where(narrow, cfg["st_limit_proxy"], cfg["mainboard_limit_proxy"]))
+    common = np.where(bands[after], cfg["star_limit_proxy"],
+                      np.where(narrow, cfg["st_limit_proxy"], cfg["mainboard_limit_proxy"]))
+    # 北交所 3.3.11。和沪深一样，限价判断预留 0.2 个百分点，不能模拟排队。
+    # https://www.bse.cn/jygl_list/200010919.html
+    return np.where(bands[3], .298, common) if len(bands) == 4 else common
 
 
 def listed_as(symbol, day):

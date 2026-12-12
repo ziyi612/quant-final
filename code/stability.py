@@ -126,8 +126,8 @@ def loss_tail(daily):
     return -np.partition(x, n-1)[:n].mean()
 
 
-def account(d, t, short):
-    cfg = r.DEFAULT_CONFIG
+def account(d, t, short, *, cfg=None):
+    cfg = r.DEFAULT_CONFIG if cfg is None else cfg
     row = metrics(d, t, cfg, short)
     rate = (cfg["management_fee_annual"]+cfg["custody_fee_annual"])/g.ANNUAL
     net = (1+row["total_return"])*(1-rate)**len(d)

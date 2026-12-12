@@ -131,9 +131,9 @@ def pairs(results, key):
         yield from compare_one(results, key, name)
 
 
-def compare_one(results, key, name):
+def compare_one(results, key, name, references=("confirmed", "dual")):
     a, x = results[name]
-    for ref in ("confirmed", "dual"):
+    for ref in references:
         b, y = results[ref]
         if (a["start"] != b["start"] or a["end"] != b["end"] or a["observations"] != b["observations"]):
             raise ValueError("Unmatched comparison")

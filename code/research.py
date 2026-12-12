@@ -15,7 +15,7 @@ from typing import Any
 from adaptive import Forecast, market_breadth, peer_score, risk_budget, trade_limits, walk_forward
 from forward import AS_OF, check_forward
 from robustness import CANDIDATE, CONTROL, score_attribution, score_audit
-from market_data import Bundle, describe, load_bundle, sha256, month_ends, wide_bands, price_limits
+from market_data import Bundle, describe, load_bundle, sha256, month_ends, auction_bands, price_limits
 
 import numpy as np
 import pandas as pd
@@ -114,6 +114,9 @@ def preprocess(raw: np.ndarray, eligible: np.ndarray, cfg: dict) -> np.ndarray:
     if not eligible.any():
         return z
     x = raw[eligible]
+    if len(x) <= cfg["zscore_ddof"]:
+        z[eligible] = 0.
+        return z
     median = np.median(x, axis=0)
     mad = np.median(np.abs(x - median), axis=0)
     width = cfg["mad_multiplier"] * cfg["mad_consistency_factor"] * mad
@@ -335,7 +338,7 @@ def trade_masks(bundle: Bundle, i: int, cfg: dict, *, bands=None) -> tuple:
     previous = np.divide(bundle.marks[i-1], factor, out=np.full_like(close, np.nan), where=factor > 0)
     delta = np.divide(close, previous, out=np.full_like(close, np.nan), where=previous > 0) - 1
     if bands is None:
-        bands = wide_bands(bundle.codes)
+        bands = auction_bands(bundle.codes)
     st = bundle.frames["is_st"].iloc[i].to_numpy() == 1
     limit = price_limits(bands, bundle.dates[i], st, cfg)
     if cfg.get("legacy_limits"):

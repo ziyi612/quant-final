@@ -99,8 +99,8 @@ def pack(bars, data):
         path.replace(data/path.name)
 
 
-def read(data, key, b, ss):
-    with np.load(data/"pressure.npz", allow_pickle=False) as src:
+def read(data, key, b, ss, *, path=None):
+    with np.load(data/"pressure.npz" if path is None else path, allow_pickle=False) as src:
         x = src[key]
         dates = pd.DatetimeIndex(src[key+"_days"])
         if (not np.array_equal(b.codes, src[key+"_codes"]) or dates.has_duplicates

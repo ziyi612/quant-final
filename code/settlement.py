@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 
 from continuation import readonly
-from market_data import REFORM, dated_rows, describe, wide_bands, price_limits
+from market_data import REFORM, dated_rows, describe, auction_bands, price_limits
 from robustness import CANDIDATE, CONTROL
 
 STYLES = (CONTROL, "iv_breadth", "peer", CANDIDATE)
@@ -172,8 +172,8 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
     coefficient = spec.get("impact_coefficient", 0.)
     if not np.isfinite(coefficient) or coefficient < 0:
         raise ValueError("Impact coefficient must be finite and nonnegative")
-    bands = wide_bands(b.codes)
-    ceilings = tuple(np.where(wide, 1.2, 1.1) for wide in bands[:2])
+    bands = auction_bands(b.codes)
+    ceilings = tuple(np.where(bands[3], 1.3, np.where(wide, 1.2, 1.1)) for wide in bands[:2])
     daily, records = [], []
     for i in range(start, end):
         date = b.dates[i]
@@ -206,6 +206,9 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
         cash_before = cash
         if i in schedule:
             can_buy, can_sell = r.trade_masks(b, i, cfg, bands=bands)
+            if hasattr(b, "restrict_auction"):
+                can_buy = b.restrict_auction(date, "buy", can_buy)
+                can_sell = b.restrict_auction(date, "sell", can_sell)
             accepted, paid1 = match_buy(first_buy, mark, can_buy & ~ended, fee)
             released = np.where(can_sell & ~ended & (mark <= orders.ceiling), sell_order, 0.)
             proceeds = released * mark
@@ -233,13 +236,15 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
             limit = price_limits(bands, date, st, cfg)
             if mode == "next_open":
                 price = b.marks[i-1]*relative
-                possible = np.isfinite(relative) & (relative > 0)
+                possible = traded & np.isfinite(relative) & (relative > 0)
             else:
                 price = mark
                 relative = np.divide(mark, b.marks[i-1], out=np.zeros_like(mark), where=b.marks[i-1] > 0)
                 possible = traded
             if cfg["approximate_price_limit_filter"]:
                 possible = possible & (relative-1 < limit)
+            if hasattr(b, "restrict_auction"):
+                possible = b.restrict_auction(date, mode, possible)
             filled, paid2 = match_buy(second_buy, price, possible & ~ended, fee)
             bought = float(paid2.sum())
             reserved = second_buy.reserve

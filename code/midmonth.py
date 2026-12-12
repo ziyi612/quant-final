@@ -66,10 +66,10 @@ def archive_fields(src, market, n):
                 returns_e8=src[prefix+"returns_e8"][keep, :n])
 
 
-def extract(market, bars, financial, raw, pe, data, *, early=False):
+def extract(market, bars, financial, raw, pe, data, *, early=False, schedule=months):
     source = data/(ARCHIVE if early else SOURCES)[market]
     dates = pd.DatetimeIndex(calendar_data(data, early)[0])
-    ix = months(dates, early=early)
+    ix = schedule(dates, early=early)
     exchange = "sh" if market == "sh" else "sz"
     with np.load(source, allow_pickle=False) as src:
         orig = archive_fields(src, market, len(dates)) if early else src
@@ -84,7 +84,7 @@ def extract(market, bars, financial, raw, pe, data, *, early=False):
                 x[field] = frame.iloc[ix].to_numpy(dtype=float).T
         else:
             x = extract_arrays(bars, financial, dates, symbols=[exchange+"."+c[:6] for c in codes],
-                               market=exchange, start=EARLY_FIRST if early else FIRST, signal_indices=ix)
+                               market=exchange, start=dates[ix[0]+1], signal_indices=ix)
             for name in ("codes", "first", "last", "returns_e8"):
                 if not np.array_equal(x.pop(name), orig[name]):
                     raise ValueError(f"Mismatch against daily panel in {name}")
@@ -98,23 +98,28 @@ def extract(market, bars, financial, raw, pe, data, *, early=False):
     return {market+"_"+k: val for k, val in x.items()}
 
 
-def pack(bars, financial, raw, pe, data, destination, *, early=False):
+def pack(bars, financial, raw, pe, data, destination, *, early=False, schedule=months, extra=None):
     dates = pd.DatetimeIndex(calendar_data(data, early)[0])
-    x = dict(signal_dates=dates[months(dates, early=early)].to_numpy("datetime64[D]"))
+    x = dict(signal_dates=dates[schedule(dates, early=early)].to_numpy("datetime64[D]"))
     for market in (ARCHIVE if early else SOURCES):
-        x.update(extract(market, bars, financial, raw, pe, data, early=early))
+        x.update(extract(market, bars, financial, raw, pe, data, early=early, schedule=schedule))
+    if extra:
+        if x.keys() & extra.keys():
+            raise ValueError("Duplicate scheduled data fields")
+        x.update(extra)
     np.savez_compressed(destination, **x)
 
 
-def inputs(data, market, path=None, *, early=False):
+def inputs(data, market, path=None, *, early=False, schedule=months):
     """保留原日历和行号。只在信号日装入估值，在首笔和补单时读相应成交状态。"""
     source = data/(ARCHIVE if early else SOURCES)[market]
-    first, last = (EARLY_FIRST, EARLY_LAST) if early else (FIRST, LAST)
+    last = EARLY_LAST if early else LAST
     if path is None:
         path = data/("fifth.npz" if early else "midmonth.npz")
     calendar, benchmark = calendar_data(data, early)
     dates = pd.DatetimeIndex(calendar)
-    ix = months(dates, early=early)
+    ix = schedule(dates, early=early)
+    first = str(dates[ix[0]+1].date())
     with np.load(path, allow_pickle=False) as src:
         if not np.array_equal(src["signal_dates"], calendar[ix]):
             raise ValueError("Wrong set of midmonth dates")
