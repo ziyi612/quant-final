@@ -29,7 +29,7 @@ MARKETS = ps.p.MARKETS
 
 
 def account(panels, q, arm, fee, start, end, *, severe=False, foreign=False, strict=False,
-            shifted=False, buy_policy=None):
+            shifted=False, buy_policy=None, capital=None, selector=None, holdings=None, weight_cap=None):
     """每组都重新建仓。交接仅换算份额，先前的持仓和现金完整保留。"""
     if (arm not in ARMS+EXTRA or fee not in COSTS or (severe and (foreign or shifted))
             or (strict and not foreign) or (shifted and foreign)):
@@ -41,7 +41,16 @@ def account(panels, q, arm, fee, start, end, *, severe=False, foreign=False, str
             raise ValueError("Foreign test has no fundamental baseline")
         q = q.assign(confirmed=q.ordered)
     spec, _, by = breadth.settings(base, fee, q)
-    capital = 10_000_000_000 if foreign else 300_000_000 if severe else 100_000_000
+    if capital is None:
+        capital = 10_000_000_000 if foreign else 300_000_000 if severe else 100_000_000
+    if not np.isfinite(capital) or capital <= 0:
+        raise ValueError("Invalid account capital")
+    if holdings is not None:
+        if not isinstance(holdings, int) or holdings < 1:
+            raise ValueError("Invalid target count")
+        spec["holdings"] = holdings
+    if selector is not None:
+        spec["selector"] = selector
     participation = .01 if strict else .025 if severe else .05
     spec["initial_capital"] = capital
     if severe:
@@ -68,6 +77,10 @@ def account(panels, q, arm, fee, start, end, *, severe=False, foreign=False, str
                    approximate_price_limit_filter=not foreign,
                    backtest_start=str(b.dates[ss[0].execute_index].date()),
                    backtest_end=min(str(b.dates[-1].date()), end))
+        if weight_cap is not None:
+            if not 0 < weight_cap <= cfg["inverse_volatility_weight_cap"]:
+                raise ValueError("Alternative weight cap may only tighten risk")
+            cfg["inverse_volatility_weight_cap"] = weight_cap
         spec["confirmed_exposure"] = {s.index: by[s.date] for s in ss}
         budget = Budget(actions, cfg["inverse_volatility_weight_cap"], use_weights=arm in (TRIAL, "size_only"),
                         use_plan=arm in (TRIAL, "orders_only"))

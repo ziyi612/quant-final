@@ -8,6 +8,7 @@
 """沪深多因子回测。安装上列依赖后在项目根目录运行 python run.py，无需联网获取行情。
 
 python run.py --core-only         只复算沪深核心对照，输出 results_core/study_overview.csv
+python run.py --unified           复验沪深及创业板共用现金的组合，见 results_unified/validation.json
 python run.py --sweep             复验股票账户的逆回购、佣金和结算压力，见 results_sweep/validation.json
 python run.py --ownership         复验不同持有期浮盈比例和仓位恢复，见 results_ownership/validation.json
 python run.py --dollars           复验美元账户、两组基金与交易压力，见 results_dollars/validation.json
@@ -142,6 +143,7 @@ def main() -> None:
     parser.add_argument("--capacity-stress", action="store_true", help="只检验起始资金与冲击成本")
     parser.add_argument("--generalization", action="store_true", help="在三个股票池逐年重开账户，分解选股与仓位贡献")
     parser.add_argument("--stability", action="store_true", help="比较风格权重、尾部损失和交易成本")
+    parser.add_argument("--unified", action="store_true", help="比较三市共用资金与等本金分账")
     parser.add_argument("--sweep", action="store_true", help="按资金实际可用时间复验逆回购和成交压力")
     parser.add_argument("--ownership", action="store_true", help="按不同持有期的估算盈亏调整仓位")
     parser.add_argument("--dollars", action="store_true", help="在两个互补美股池和合并股票池复验五种组合")
@@ -160,7 +162,7 @@ def main() -> None:
     output = args.output_dir or project / ("results_legacy" if args.legacy_limits else "results")
     python = [sys.executable, "-B"]
     data = args.data_dir or project / "data"
-    experiments = (args.breadth, args.intramonth, args.neighbors, args.inventory, args.reserve, args.priority, args.dollars, args.ownership, args.sweep)
+    experiments = (args.breadth, args.intramonth, args.neighbors, args.inventory, args.reserve, args.priority, args.dollars, args.ownership, args.sweep, args.unified)
     if any(experiments):
         if (sum(experiments) > 1 or args.pressure or args.regime
                 or args.stability or args.generalization or args.core_only
@@ -168,7 +170,10 @@ def main() -> None:
             parser.error("Choose one study with its fixed comparison settings")
         sys.dont_write_bytecode = True
         sys.path.insert(0, str(code))
-        if args.sweep:
+        if args.unified:
+            from unified_study import study
+            study(data, args.output_dir or project/"results_unified")
+        elif args.sweep:
             from sweep_study import study
             study(data, args.output_dir or project/"results_sweep")
         elif args.ownership:

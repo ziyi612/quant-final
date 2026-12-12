@@ -267,7 +267,8 @@ def allocation(signal: Signal, held: np.ndarray, spec: dict, cfg: dict,
     if spec.get("capacity_blend", False):
         from pressure import retain
         score, dynamic = retain(signal, held, forecasts, spec, cfg, nav)
-    selected = ranked_selection(score, signal.eligible, held, spec["holdings"], spec["buffer"])
+    select = spec.get("selector", ranked_selection)
+    selected = select(score, signal.eligible, held, spec["holdings"], spec["buffer"])
     if spec["allocation"] == "inverse_volatility":
         weights = inverse_volatility_weights(signal.volatility[selected], cfg["inverse_volatility_weight_cap"])
     else:
