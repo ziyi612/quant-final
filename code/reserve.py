@@ -126,8 +126,8 @@ def add_income(d, t):
 
 
 def simulate(prepared, q, rule, fee, start, end, *, severe=False, shifted=False,
-             allocator=FundOrders, buy_policy=None):
-    capital = 300_000_000 if severe else 100_000_000
+             allocator=FundOrders, buy_policy=None, usd=False):
+    capital = (3 if severe else 1)*(10_000_000 if usd else 100_000_000)
     part = .025 if severe else .05
     spec, _, by = breadth.settings("ordered", fee, q)
     spec.update(initial_capital=capital, impact_coefficient=1. if severe else 0.)
@@ -142,6 +142,8 @@ def simulate(prepared, q, rule, fee, start, end, *, severe=False, shifted=False,
             state = handoff(previous, b, ss[0].index, state[0])[0], state[1]
         cfg = dict(ps.r.DEFAULT_CONFIG, initial_capital_rmb=capital, capacity_participation=part,
                    backtest_start=str(b.dates[ss[0].index+1].date()), backtest_end=min(end, str(b.dates[-1].date())))
+        if usd:
+            cfg["approximate_price_limit_filter"] = False
         spec["confirmed_exposure"] = {s.index: by[s.date] for s in ss}
         policy, track = allocator(strength[fee], rule), Book()
         d, t, state = replay(b, ss, fs, spec, cfg, px, "next_close" if severe else "next_open",
@@ -191,6 +193,16 @@ def simulate(prepared, q, rule, fee, start, end, *, severe=False, shifted=False,
     if shifted:
         mon = d.groupby(d.date.dt.to_period("M"))
         result["positive_month_share"] = (mon.nav.last() > mon.prior.first()).iloc[1:].mean()
+    if usd:
+        # 美股缺报持仓按末次估值留存。期末视为零的敏感性独立列出，持仓决策不受影响。
+        pos = previous.dates.get_loc(dates[-1])
+        stale = previous.frames["vol"].iloc[pos].to_numpy() <= 0
+        residual = state[0][stale] @ previous.marks[pos, stale]
+        result.update(terminal_stale=residual/d.nav.iat[-1],
+                      annual_zero=(d.nav.iat[-1]-residual)**(252/len(d))-1)
+        result.pop("after_product_fees")
+        for key in ("starting_assets", "ending_assets", "trading_cost"):
+            result[key+"_usd"] = result.pop(key+"_rmb")
     return result, d, t
 
 
