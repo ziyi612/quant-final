@@ -264,9 +264,9 @@ def external(data):
     return pd.DataFrame(rows)
 
 
-def diagnostics(daily):
+def diagnostics(daily, *, trial=TRIAL, references=REFERENCES):
     intervals, omissions = [], []
-    daily = daily[daily.rule.isin(ARMS)]
+    daily = daily[daily.rule.isin((*references, trial))]
     for sample in ("course", "earlier", "past"):
         block = daily[daily["sample"] == sample]
         dates = block.date.dt.to_period("M")
@@ -276,8 +276,8 @@ def diagnostics(daily):
         if frame.isna().any().any() or days.sum()*len(frame.columns) != len(block):
             raise ValueError("Incomplete monthly returns")
         indices, gaps = [], []
-        for m, fee, ref in product(sorted(block.market.unique()), ps.h.COSTS, REFERENCES):
-            before, after = (frame[m, fee, k].to_numpy() for k in (ref, TRIAL))
+        for m, fee, ref in product(sorted(block.market.unique()), ps.h.COSTS, references):
+            before, after = (frame[m, fee, k].to_numpy() for k in (ref, trial))
             key = dict(market=m, cost_bps=fee, reference=ref, sample=sample)
             indices.append(key)
             gaps.append(after-before)

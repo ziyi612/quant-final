@@ -8,6 +8,7 @@
 """沪深多因子回测。安装上列依赖后在项目根目录运行 python run.py，无需联网获取行情。
 
 python run.py --core-only         只复算沪深核心对照，输出 results_core/study_overview.csv
+python run.py --neighbors         复验近邻选股、月中调仓及六组境外选股对照，见 results_neighbors/validation.json
 python run.py --intramonth        复验月中仓位触发、历史交接和跨市场表现，见 results_intramonth/validation.json
 python run.py --breadth           复验两轮仓位调整、错日成交和跨市场表现，见 results_breadth/validation.json
 python run.py --pressure          复验盘中抛压、振幅、换手与错日交易，见 results_pressure/validation.json
@@ -135,6 +136,7 @@ def main() -> None:
     parser.add_argument("--capacity-stress", action="store_true", help="只检验起始资金与冲击成本")
     parser.add_argument("--generalization", action="store_true", help="在三个股票池逐年重开账户，分解选股与仓位贡献")
     parser.add_argument("--stability", action="store_true", help="比较风格权重、尾部损失和交易成本")
+    parser.add_argument("--neighbors", action="store_true", help="检验近邻选股、月度版本与跨市场表现")
     parser.add_argument("--intramonth", action="store_true", help="单账户按月中仓位差触发调仓")
     parser.add_argument("--breadth", action="store_true", help="复验风险上限与回补、错日调仓及外部市场")
     parser.add_argument("--pressure", action="store_true", help="隔离 2026 年，复验日内因子、交易约束和错位调仓")
@@ -146,13 +148,17 @@ def main() -> None:
     output = args.output_dir or project / ("results_legacy" if args.legacy_limits else "results")
     python = [sys.executable, "-B"]
     data = args.data_dir or project / "data"
-    if args.breadth or args.intramonth:
-        if ((args.breadth and args.intramonth) or args.pressure or args.regime or args.stability or args.generalization or args.core_only
+    if args.breadth or args.intramonth or args.neighbors:
+        if (sum([args.breadth, args.intramonth, args.neighbors]) > 1 or args.pressure or args.regime
+                or args.stability or args.generalization or args.core_only
                 or args.capacity_stress or args.legacy_limits or args.with_figures or args.config or args.benchmark_path):
             parser.error("Choose one study with its fixed comparison settings")
         sys.dont_write_bytecode = True
         sys.path.insert(0, str(code))
-        if args.intramonth:
+        if args.neighbors:
+            from neighbors import study
+            study(data, args.output_dir or project/"results_neighbors")
+        elif args.intramonth:
             from intramonth import study
             study(data, args.output_dir or project/"results_intramonth")
         else:
