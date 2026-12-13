@@ -105,6 +105,9 @@ class FundBudget:
         self.enabled = enabled
         self.rows = []
 
+    def defensive_limits(self, room):
+        return min(.25, room*.5)
+
     def __call__(self, s, history, units, cash, target, limits, upper):
         i = s.index
         if (len(history) != i+1 or i < 252 or s.date != self.series.dates[i] or target[-2:].any()
@@ -117,7 +120,7 @@ class FundBudget:
         required = np.maximum(target[:-2], held[:-2]-movable[:-2]).sum()
         room = max(0., 1.-required)
         active = self.series.traded[i-252:i+1].all(axis=0) & self.enabled
-        sleeve = np.minimum(movable[-2:], min(.25, room*.5))*active
+        sleeve = np.minimum(movable[-2:], self.defensive_limits(room))*active
         combined = np.r_[target[:-2], sleeve]
         if (combined.sum() > 1+1e-10 or sleeve.sum() > room+1e-10 or not np.isfinite(combined).all()
                 or (combined < 0).any() or target[:-2].max() > .02+1e-10):
@@ -133,7 +136,7 @@ class FundBudget:
 
 
 def account(prepared, group, state, start, end, capital, fee, severe, rates=None, *,
-            defensive=True, model="rotation", joint=None, buy_policy=None):
+            defensive=True, model="rotation", joint=None, buy_policy=None, between=None):
     (b, main, mid, fs, px), series = prepared
     spec, _, by = breadth.settings("ordered", fee, state)
     quotas = []
@@ -155,6 +158,8 @@ def account(prepared, group, state, start, end, capital, fee, severe, rates=None
         raise ValueError("Invalid account interval or fee")
     regular = [main[j] for j in ix]
     schedule = intramonth.routine(regular, [mid[j] for j in ix], by) if mid else regular
+    if between is not None:
+        between.start(schedule)
     spec["confirmed_exposure"] = {s.index: pressure.exposure(by[s.date]) for s in schedule}
     cfg = dict(research.DEFAULT_CONFIG, initial_capital_rmb=capital, capacity_participation=.025 if severe else .05,
                approximate_price_limit_filter=True, backtest_start=str(b.dates[schedule[0].execute_index].date()),
@@ -163,9 +168,12 @@ def account(prepared, group, state, start, end, capital, fee, severe, rates=None
     budget = FundBudget(series, defensive) if joint is None else joint
     bids = priority.Bids(priority=True, narrow=False, with_funds=True) if buy_policy is None else buy_policy
     d, t, final = settlement.replay(b, schedule, fs, spec, cfg, px, "next_close" if severe else "next_open",
-                                     opening_positions=track, target_rule=budget, buy_policy=bids)
+                                     opening_positions=track, target_rule=budget, buy_policy=bids, between=between)
     interest = np.zeros(len(d))
-    if rates is not None:
+    if rates is not None and between is not None:
+        from resilience_study import overnight
+        interest = overnight(d.set_index("date"), t, between.log, rates, capital)
+    elif rates is not None:
         book, _ = repo_cash.sweep(d.set_index("date"), *rates, capital)
         np.testing.assert_array_equal(book.date, d.date)
         interest = (book.nav-book.base_nav).to_numpy()

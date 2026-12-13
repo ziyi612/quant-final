@@ -250,6 +250,9 @@ class Policy:
         self.fee = fee
         self.audit = []
 
+    def upper_bounds(self, signal, idx, target, stranded, lo, hi):
+        return hi
+
     def __call__(self, signal, history, units, cash, target, limits, upper):
         i = signal.index
         idx = np.flatnonzero(target > 0)
@@ -267,6 +270,7 @@ class Policy:
         lo = np.minimum(left[idx], hi)
         stranded = left.copy()
         stranded[idx] -= lo
+        hi = self.upper_bounds(signal, idx, target, stranded, lo, hi)
         residue = float(stranded.sum())
         total = np.clip(budget-residue, 0., hi.sum())
         nominal = target[idx]

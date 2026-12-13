@@ -8,6 +8,8 @@
 """沪深多因子回测。安装上列依赖后在项目根目录运行 python run.py，无需联网获取行情。
 
 python run.py --core-only         只复算沪深核心对照，输出 results_core/study_overview.csv
+python run.py --cushion           按季度高点和市场广度调整风险，见 results_cushion/validation.json
+python run.py --balanced          复验市值分组和每日广度触发，见 results_balanced/validation.json
 python run.py --guarded           复验成交偏离的事前防护，见 results_guarded/validation.json
 python run.py --joint             复验股票与黄金、国债共用风险预算，见 results_joint/validation.json
 python run.py --net               复验股票交易成本、持仓和组合风险的联合约束，见 results_net/validation.json
@@ -152,6 +154,8 @@ def main() -> None:
     parser.add_argument("--capacity-stress", action="store_true", help="只检验起始资金与冲击成本")
     parser.add_argument("--generalization", action="store_true", help="在三个股票池逐年重开账户，分解选股与仓位贡献")
     parser.add_argument("--stability", action="store_true", help="比较风格权重、尾部损失和交易成本")
+    parser.add_argument("--balanced", action="store_true", help="按市值分组并每日检查市场广度，含错日和金价复验")
+    parser.add_argument("--cushion", action="store_true", help="按账户实际损失和市场广度收缩风险，含错日和金价复验")
     parser.add_argument("--guarded", action="store_true", help="调仓、首次买入和补单前预留成交风险")
     parser.add_argument("--joint", action="store_true", help="股票与防御资产共用风险预算，含异期金价压力测试")
     parser.add_argument("--net", action="store_true", help="纯股票与现金账户，按交易费用、历史风险和流动性构建持仓")
@@ -178,7 +182,8 @@ def main() -> None:
     python = [sys.executable, "-B"]
     data = args.data_dir or project / "data"
     experiments = (args.breadth, args.intramonth, args.neighbors, args.inventory, args.reserve, args.priority, args.dollars, args.ownership,
-                   args.sweep, args.unified, args.resilience, args.rotation, args.crossfit, args.net, args.joint, args.guarded)
+                   args.sweep, args.unified, args.resilience, args.rotation, args.crossfit, args.net, args.joint, args.guarded,
+                   args.balanced, args.cushion)
     if any(experiments):
         if (sum(experiments) > 1 or args.pressure or args.regime
                 or args.stability or args.generalization or args.core_only
@@ -186,7 +191,11 @@ def main() -> None:
             parser.error("Choose one study with its fixed comparison settings")
         sys.dont_write_bytecode = True
         sys.path.insert(0, str(code))
-        if args.guarded:
+        if args.balanced or args.cushion:
+            from balanced_study import study
+            rule = "balanced" if args.balanced else "cushion"
+            study(data, args.output_dir or project/("results_"+rule), rule=rule)
+        elif args.guarded:
             from joint_study import study
             study(data, args.output_dir or project/"results_guarded", trial="guarded")
         elif args.joint:
