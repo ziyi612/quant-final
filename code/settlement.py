@@ -152,7 +152,7 @@ def match_buy(order, price, can_buy, fee):
 
 
 def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, opening_positions=None, target_rule=None,
-           buy_policy=None):
+           buy_policy=None, overlay=None):
     """首日收盘只能用原现金买入。余单在次日开盘或收盘结算，两个交易日共用一次限额。"""
     import research as r
     from adaptive import trade_limits
@@ -160,6 +160,8 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
 
     if mode not in ("next_open", "next_close"):
         raise ValueError("Unrecognized second auction")
+    if overlay is not None and any(x is not None for x in (target_rule, buy_policy)):
+        raise ValueError("Incompatible trading policies")
     schedule = {s.execute_index: s for s in signals}
     start = int(b.dates.searchsorted(cfg["backtest_start"]))
     end = int(b.dates.searchsorted(cfg["backtest_end"], side="right"))
@@ -189,6 +191,8 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
             target[selected] = weights
             if target_rule is not None:
                 target = target_rule(signal, b.marks[:i], units, cash, target, limits, upper)
+            if overlay is not None:
+                target = overlay.rebalance(signal, target)
             orders = plan(units, cash, b.marks[i-1], target, limits, upper)
             exposed = (orders.buy > 0) | (orders.sell > 0)
             impact = (Impact.build(np.where(exposed, signal.volatility, 0.), limits, cfg["capacity_participation"], coefficient)
@@ -201,6 +205,10 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
             sell_order = np.minimum(orders.sell, np.divide(limits, orders.ceiling,
                                     out=np.zeros_like(units), where=orders.ceiling > 0))
             base_nav = previous
+        extra = None
+        if overlay is not None and i not in schedule and i-1 not in schedule:
+            # 第 i 日交易前只传到 i-1 日收盘，预留现金后才能读取当日成交状态与价格。
+            extra = overlay.prepare(i-1, units, cash, b.marks[:i], spec, cfg, ceilings[int(date >= REFORM)])
         ended = b.out <= np.datetime64(date.date())
         units[ended] = 0.
         mark = b.marks[i]
@@ -270,6 +278,12 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
                             "first_buys": paid1.sum(), "first_sales": proceeds.sum(), "second_buys": bought,
                             "turnover": total.sum()/(2*base_nav), "max_participation": participation.max(),
                             "fills": int((notional1 > 1e-12).sum()+(paid2 > 1e-12).sum())})
+        elif extra is not None:
+            fill = overlay.execute(extra, i, date, mark, b.marks[i-1], ended, bands, cfg, fee)
+            units += fill.change
+            bought, sold, reserved = fill.bought, fill.sold, fill.reserved
+            buy_impact, sell_impact = fill.buy_impact, fill.sell_impact
+            cash = max(0., cash-bought*(1+fee)-buy_impact) + sold*(1-fee) - sell_impact
         cost = (bought+sold)*fee + buy_impact + sell_impact
         if bought*(1+fee)+buy_impact > reserved+1e-11 or sold*(1-fee) < sell_impact-1e-11:
             raise ArithmeticError("Insufficient reservation for size-dependent costs")

@@ -39,14 +39,16 @@ def auction(b, date, row):
     return relative, flags
 
 
-def merge(panels):
+def merge(panels, *, markets=MARKETS):
+    if markets not in (MARKETS, MARKETS[:2]):
+        raise ValueError("Invalid stock exchanges")
     books, regular, mid, forecasts, prices = zip(*panels, strict=True)
     dates = books[0].dates
     codes = np.concatenate([b.codes for b in books])
-    if (len(books) != len(MARKETS) or len(np.unique(codes)) != len(codes)
+    if (len(books) != len(markets) or len(np.unique(codes)) != len(codes)
             or not all(b.dates.equals(dates) for b in books)):
         raise ValueError("Expected disjoint and aligned markets")
-    group = np.repeat(np.arange(len(books)), [len(b.codes) for b in books])
+    group = np.repeat(np.arange(len(markets)), [len(b.codes) for b in books])
     for b in books:
         if (b.marks.shape != (len(dates), len(b.codes)) or hasattr(b, "restrict_auction")
                 or any(not b.frames[k].index.equals(dates) or not np.array_equal(b.frames[k].columns, b.codes)
@@ -115,10 +117,11 @@ def global_scores(panel):
     return b, main, mid, scores, px
 
 
-def consensus(panel, states, *, cautious):
+def consensus(panel, states, *, cautious, markets=MARKETS):
     """用同一时点三个仓位建议的最小值作为账户上限。均值仅作机制对照。"""
     _, main, mid, *_ = panel
-    if len(states) != len(MARKETS) or len({s.index[0] for s in states}) != 1:
+    if (markets not in (MARKETS, MARKETS[:2]) or len(states) != len(markets)
+            or len({s.index[0] for s in states}) != 1):
         raise ValueError("Mismatched account starts")
     days = sorted(s.date for s in [*main, *mid] if s.date >= states[0].index[0])
     budgets = np.array([q.loc[days, "ordered"] for q in states]).T

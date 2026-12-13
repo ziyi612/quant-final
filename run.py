@@ -2,12 +2,18 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #   "numpy>=1.26", "pandas>=2.2", "scipy>=1.12", "statsmodels>=0.14.2",
-#   "matplotlib>=3.8"
+#   "matplotlib>=3.8", "scikit-learn==1.8.0"
 # ]
 # ///
 """沪深多因子回测。安装上列依赖后在项目根目录运行 python run.py，无需联网获取行情。
 
 python run.py --core-only         只复算沪深核心对照，输出 results_core/study_overview.csv
+python run.py --joint             复验股票与黄金、国债共用风险预算，见 results_joint/validation.json
+python run.py --net               复验股票交易成本、持仓和组合风险的联合约束，见 results_net/validation.json
+python run.py --crossfit          复验按证券与年份隔离的学习排序，见 results_crossfit/validation.json
+python run.py --rotation          复验独立选股、风格轮换与股基共用账户，见 results_rotation/validation.json
+python run.py --resilience        复验财报与量价选股、逐日风控及异日交易，见 results_resilience/validation.json
+python code/family_review.py      按默认目录读以上五项结果，检查重复比较和收益集中程度
 python run.py --unified           复验沪深及创业板共用现金的组合，见 results_unified/validation.json
 python run.py --sweep             复验股票账户的逆回购、佣金和结算压力，见 results_sweep/validation.json
 python run.py --ownership         复验不同持有期浮盈比例和仓位恢复，见 results_ownership/validation.json
@@ -143,6 +149,11 @@ def main() -> None:
     parser.add_argument("--capacity-stress", action="store_true", help="只检验起始资金与冲击成本")
     parser.add_argument("--generalization", action="store_true", help="在三个股票池逐年重开账户，分解选股与仓位贡献")
     parser.add_argument("--stability", action="store_true", help="比较风格权重、尾部损失和交易成本")
+    parser.add_argument("--joint", action="store_true", help="股票与防御资产共用风险预算，含异期金价压力测试")
+    parser.add_argument("--net", action="store_true", help="纯股票与现金账户，按交易费用、历史风险和流动性构建持仓")
+    parser.add_argument("--crossfit", action="store_true", help="按证券分组，冻结 2020 年以后的模型权重")
+    parser.add_argument("--rotation", action="store_true", help="比较风格轮换、股票与防御基金的联合配置")
+    parser.add_argument("--resilience", action="store_true", help="固定新规则与两套原账户比较，隔离 2026 年")
     parser.add_argument("--unified", action="store_true", help="比较三市共用资金与等本金分账")
     parser.add_argument("--sweep", action="store_true", help="按资金实际可用时间复验逆回购和成交压力")
     parser.add_argument("--ownership", action="store_true", help="按不同持有期的估算盈亏调整仓位")
@@ -162,7 +173,8 @@ def main() -> None:
     output = args.output_dir or project / ("results_legacy" if args.legacy_limits else "results")
     python = [sys.executable, "-B"]
     data = args.data_dir or project / "data"
-    experiments = (args.breadth, args.intramonth, args.neighbors, args.inventory, args.reserve, args.priority, args.dollars, args.ownership, args.sweep, args.unified)
+    experiments = (args.breadth, args.intramonth, args.neighbors, args.inventory, args.reserve, args.priority, args.dollars, args.ownership,
+                   args.sweep, args.unified, args.resilience, args.rotation, args.crossfit, args.net, args.joint)
     if any(experiments):
         if (sum(experiments) > 1 or args.pressure or args.regime
                 or args.stability or args.generalization or args.core_only
@@ -170,7 +182,22 @@ def main() -> None:
             parser.error("Choose one study with its fixed comparison settings")
         sys.dont_write_bytecode = True
         sys.path.insert(0, str(code))
-        if args.unified:
+        if args.joint:
+            from joint_study import study
+            study(data, args.output_dir or project/"results_joint")
+        elif args.net:
+            from net_study import study
+            study(data, args.output_dir or project/"results_net")
+        elif args.crossfit:
+            from crossfit_study import study
+            study(data, args.output_dir or project/"results_crossfit")
+        elif args.rotation:
+            from rotation_study import study
+            study(data, args.output_dir or project/"results_rotation")
+        elif args.resilience:
+            from resilience_study import study
+            study(data, args.output_dir or project/"results_resilience")
+        elif args.unified:
             from unified_study import study
             study(data, args.output_dir or project/"results_unified")
         elif args.sweep:

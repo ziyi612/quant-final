@@ -1,8 +1,10 @@
-"""沪深与创业板第四个交易日的异日复验输入。仅提取到 2021 年 12 月。
+"""沪深与创业板的异日复验输入。默认第 4 个交易日，截止 2021 年 12 月。
 python code/fourth.py bars.sqlite financial.sqlite raw_dir pe_ttm_sh.csv data
 
 2016 年 2 月至 2021 年 12 月共 71 个按月信号，第五日收盘首次撮合，第六日开盘补买。
-71 个信号日与月末、月中、月初或月末倒数第四日的历史安排均错开。8 个月的成交日
+另加 --variant eighth 时每月第 8 个交易日取信号，截止 2025 年 12 月，第 9、10 个交易日成交。
+另加 --variant late 时每月 15 日后第 3 个交易日取信号，截止 2025 年 12 月，后两天成交。
+原 71 个信号日与月末、月中、月初或月末倒数第四日的历史安排均错开。8 个月的成交日
 与其观察或成交日有重叠。股票和每日估值路径复用旧样本，
 不能用来证明独立新市场或新时间段的表现。原始公告与复权数据的事后修订风险仍在。
 沪市沿用课程估值和原成交状态，另应用两段风险警示校正。深市使用当时已公告股本。
@@ -33,23 +35,26 @@ from transfer import extract_arrays, from_arrays
 
 FILE = "fourth.npz"
 FIRST, LAST = "2016-02-01", "2021-12-31"
+CALENDARS = {"fourth": (LAST, 71, 0, 3), "eighth": ("2025-12-31", 119, 0, 7),
+             "late": ("2025-12-31", 119, 15, 2)}
 SOURCES = {"sh": "market.npz", "sz": "transfer.npz", "chinext": "chinext.npz"}
 
 
-def months(days):
-    starts = pd.date_range(FIRST, LAST, freq="MS")
-    indices = days.searchsorted(starts)+3
-    if (days.has_duplicates or not days.is_monotonic_increasing or len(indices) != 71
-            or indices[0] < 252 or indices[-1]+2 >= len(days) or days[-1] != pd.Timestamp(LAST)
+def months(days, *, variant="fourth"):
+    last, count, skip, offset = CALENDARS[variant]
+    starts = pd.date_range(FIRST, last, freq="MS")
+    indices = days.searchsorted(starts+pd.Timedelta(days=skip))+offset
+    if (days.has_duplicates or not days.is_monotonic_increasing or len(indices) != count
+            or indices[0] < 252 or indices[-1]+2 >= len(days) or days[-1] != pd.Timestamp(last)
             or any(not days[indices+k].to_period("M").equals(starts.to_period("M")) for k in range(3))):
-        raise ValueError("Missing fourth-day decision or execution session")
+        raise ValueError("Missing alternate decision or execution session")
     return indices
 
 
-def sample(data, market):
+def sample(data, market, *, variant="fourth"):
     with np.load(data/"market.npz", allow_pickle=False) as f:
         dates = f["dates"]
-        n = dates.searchsorted(np.datetime64(LAST), side="right")
+        n = dates.searchsorted(np.datetime64(CALENDARS[variant][0]), side="right")
         benchmark = f["benchmark"][:n]
     path = data/SOURCES[market]
     with np.load(path, allow_pickle=False) as f:
@@ -68,10 +73,10 @@ def sample(data, market):
     return path, dates[:n], benchmark, orig
 
 
-def extract(bars, financial, raw, pe, data, market):
-    source, calendar, _, orig = sample(data, market)
+def extract(bars, financial, raw, pe, data, market, *, variant="fourth"):
+    source, calendar, _, orig = sample(data, market, variant=variant)
     dates = pd.DatetimeIndex(calendar)
-    ix = months(dates)
+    ix = months(dates, variant=variant)
     codes = orig["codes"]
     exchange = "sh" if market == "sh" else "sz"
     if market == "sh":
@@ -100,13 +105,13 @@ def extract(bars, financial, raw, pe, data, market):
     return values
 
 
-def _build(data, market, x):
-    source, calendar, benchmark, orig = sample(data, market)
+def _build(data, market, x, *, variant="fourth"):
+    source, calendar, benchmark, orig = sample(data, market, variant=variant)
     dates = pd.DatetimeIndex(calendar)
-    ix = months(dates)
+    ix = months(dates, variant=variant)
     if x["source_sha256"].item() != sha256(source) or not np.array_equal(x["days"], calendar[ix]):
-        raise ValueError("Incorrect daily file or fourth session dates")
-    cfg = dict(research.DEFAULT_CONFIG, data_dir=data, backtest_start=FIRST, backtest_end=LAST)
+        raise ValueError("Incorrect daily file or alternate dates")
+    cfg = dict(research.DEFAULT_CONFIG, data_dir=data, backtest_start=FIRST, backtest_end=str(dates[-1].date()))
     if market == "sh":
         b, adv = load_bundle(cfg), None
         keep = b.ipo <= calendar[-1]
@@ -125,10 +130,10 @@ def _build(data, market, x):
             b.frames[field] = pd.DataFrame(values, index=dates[ix], columns=b.codes).reindex(b.dates)
         op = x["second_open"]
         if op.shape != shape or np.isinf(op).any() or (op <= 0).any():
-            raise ValueError("Invalid Shanghai sixth session openings")
+            raise ValueError("Invalid Shanghai supplemental openings")
         px = {day: (v, None) for day, v in zip(dates[ix+2], op, strict=True)}
         b, _, px = sh_status.correct(data, b, [], px)
-        # 仅应用截至 2021 年底的状态差值，列顺序与绑定的 market.npz 相同。
+        # 仅应用截至各自终点的状态差值，列顺序与绑定的 market.npz 相同。
         i = dates.get_loc(pd.Timestamp(sh_recent.FIRST))
         delta = sh_recent.read(data)[keep, :len(dates)-i].T
         st = b.frames["is_st"].copy()
@@ -143,40 +148,42 @@ def _build(data, market, x):
     ss = research.build_signals(b, cfg, adv20=adv, signal_indices=ix)
     if ([s.index for s in ss] != ix.tolist() or any(not s.eligible.any() for s in ss)
             or set(px) != set(dates[ix+2])):
-        raise ValueError("Missing fourth session universe or sixth session opening")
+        raise ValueError("Missing alternate universe or opening")
     return b, ss, px
 
 
-def add_profiles(bars, data, market, x):
-    b, ss, _ = _build(data, market, x)
+def add_profiles(bars, data, market, x, *, variant="fourth"):
+    b, ss, _ = _build(data, market, x, variant=variant)
     with closing(readonly(bars)) as conn:
         traded, turn = ownership.raw(conn, b)
     rows = ownership.records(b, ss, [], traded, turn)
     x["profiles"] = np.asarray([row[1:] for row in rows])
 
 
-def pack(bars, financial, raw, pe, data, destination):
+def pack(bars, financial, raw, pe, data, destination, *, variant="fourth"):
     result = {}
     for market in SOURCES:
-        x = extract(bars, financial, raw, pe, data, market)
-        add_profiles(bars, data, market, x)
+        x = extract(bars, financial, raw, pe, data, market, variant=variant)
+        add_profiles(bars, data, market, x, variant=variant)
         result.update({market+"_"+k: v for k, v in x.items()})
     np.savez_compressed(destination, **result)
 
 
-def inputs(data, market, path=None):
-    path = data/FILE if path is None else path
+def inputs(data, market, path=None, *, variant="fourth"):
+    if variant not in CALENDARS:
+        raise ValueError("Unknown session calendar")
+    path = data/(variant+".npz") if path is None else path
     prefix = market+"_"
     with np.load(path, allow_pickle=False) as src:
         x = {k[len(prefix):]: src[k] for k in src.files if k.startswith(prefix)}
-    b, ss, px = _build(data, market, x)
+    b, ss, px = _build(data, market, x, variant=variant)
     if np.isinf(x["pressure"]).any():
         raise ValueError("Infinite pressure feature")
     b.manifest.append(describe(path))
     fs, rows = ps.signals(b, ss, x["pressure"])
     q = breadth.augment(b, ss, rows).set_index("signal_date")
     if not q.index.equals(b.dates[[s.index for s in ss]]):
-        raise ValueError("Inconsistent fourth session index")
+        raise ValueError("Inconsistent alternate session index")
     return [(b, ss, [], fs, px)], q
 
 
@@ -187,7 +194,7 @@ def profiles(data, market, q, path=None):
     if (not np.array_equal(days, q.index.to_numpy()) or not q.index.is_unique
             or x.shape != (len(q), len(ownership.FIELDS)) or not np.isfinite(x).all()
             or (x < 0).any() or (x > 1).any()):
-        raise ValueError("Unaligned fourth session turnover profile")
+        raise ValueError("Unaligned alternate turnover profile")
     return pd.DataFrame(x, index=q.index, columns=ownership.FIELDS)
 
 
@@ -195,8 +202,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("bars", "financial", "raw", "pe", "data"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--variant", choices=CALENDARS, default="fourth")
     args = parser.parse_args()
+    name = args.variant+".npz"
     with TemporaryDirectory(dir=args.data) as directory:
-        path = Path(directory)/FILE
-        pack(args.bars, args.financial, args.raw, args.pe, args.data, path)
-        path.replace(args.data/FILE)
+        path = Path(directory)/name
+        pack(args.bars, args.financial, args.raw, args.pe, args.data, path, variant=args.variant)
+        path.replace(args.data/name)
