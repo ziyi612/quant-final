@@ -1,5 +1,7 @@
 """python run.py --joint，统一计算股票、黄金和国债目标及调仓后的风险偏差。
 
+另可运行 python run.py --guarded，按历史连续两日涨跌情景和首日卖单落空情景收缩买单。
+此功能在发现原交易风险偏差后增加，见 guarded.py，未用复验期收益选择保护参数。
 遵循 net 的股票名单、历史校准、可交易限额及风险约束，再将股票与防御基金置于
 同一风险上限。策略设计时已知旧研究和本轮其他候选结果，包含事后组合选择风险。
 所有真实账户截至 2025 年，开发 2011—2019 年，2005—2010 仅作早期校准。
@@ -24,6 +26,7 @@ import crossfit
 import funds
 import gold_scenarios as gold
 import joint
+import guarded
 import net_portfolio as net
 import net_study
 import resilience_inputs as ri
@@ -33,7 +36,7 @@ import unified as u
 import unified_study as us
 
 
-def scenarios(data, selected, table, group, state, rates, series, bases, years=gold.STARTS):
+def scenarios(data, selected, table, group, state, rates, series, bases, years=gold.STARTS, *, account=joint.account):
     """独立重建每套账本。压力标记不进入股票预测或任何历史校准。"""
     history = gold.read(data)
     start, end, capital = "2020-01-01", "2025-12-31", 100_000_000
@@ -44,7 +47,7 @@ def scenarios(data, selected, table, group, state, rates, series, bases, years=g
         for fee in (15, 50):
             original, stock = bases[fee]
             args = group, state, start, end, capital, fee, False, rates
-            path, orders = joint.account(pool, table, *args)
+            path, orders = account(pool, table, *args)
             stats = ledger.describe(path, capital)
             diff = base.compare(original, path, capital)
             same = us.metrics(stock, capital)
@@ -63,7 +66,7 @@ def scenarios(data, selected, table, group, state, rates, series, bases, years=g
     return pd.DataFrame(rows)
 
 
-def freeze_cases(result, sample, original, selected, table, prepared, group, state, rates, data, series, years):
+def freeze_cases(result, sample, original, selected, table, prepared, group, state, rates, data, series, years, *, account=joint.account):
     """按全期账户比较持仓板块、基金贡献和成交压力。所有扩展账户独立结算。"""
     groups, controls = [], []
     comparison = {}
@@ -78,14 +81,14 @@ def freeze_cases(result, sample, original, selected, table, prepared, group, sta
         if not len(old):
             raise ValueError("Missing matching start date")
         stock, _ = net.account(selected, table, *args)
-        paths = {"stock": stock, "alternate": joint.account(alternative, table, *args)[0],
-                 "no_gold": joint.account(prepared, table, *args, enabled=(False, True))[0]}
+        paths = {"stock": stock, "alternate": account(alternative, table, *args)[0],
+                 "no_gold": account(prepared, table, *args, enabled=(False, True))[0]}
         for rule, path in paths.items():
             controls.append(dict(**key, rule=rule, **ledger.describe(path, capital),
                                  **base.compare(old, path, capital)))
         if severe:
             ref, ref_orders = us.account(joint.delayed(original), state, capital, fee, start, end, True, rates, group)
-            path, tickets = joint.account((joint.delayed(prepared[0]), prepared[1]), table, *args)
+            path, tickets = account((joint.delayed(prepared[0]), prepared[1]), table, *args)
             if (ref.loc[ref_orders.date, "bought"] > 1e-10).any() or (tickets.first_buys > 1e-10).any():
                 raise ArithmeticError("First-close purchase in delayed execution test")
             controls.append(dict(**key, rule="delayed", **ledger.describe(path, capital),
@@ -96,15 +99,16 @@ def freeze_cases(result, sample, original, selected, table, prepared, group, sta
             ref = crossfit.restrict(original, n)
             trial = crossfit.restrict(prepared[0], n), prepared[1]
             old_group, _ = us.account(ref, state, capital, fee, start, end, False, rates, group)
-            new, _ = joint.account(trial, table, *args)
+            new, _ = account(trial, table, *args)
             groups.append(dict(**key, group=n, **base.compare(old_group, new, capital)))
     del alternative
     result.update(restricted=pd.DataFrame(groups), controls=pd.DataFrame(controls))
     if years:
-        result["gold_stress"] = scenarios(data, selected, table, group, state, rates, series, comparison, years)
+        result["gold_stress"] = scenarios(data, selected, table, group, state, rates, series, comparison, years, account=account)
 
 
-def evaluate(data, sample, entries, history, plans, series, *, years=gold.STARTS):
+def evaluate(data, sample, entries, history, plans, series, *, years=gold.STARTS, trial="joint"):
+    account = {"joint": joint.account, "guarded": guarded.account}[trial]
     panel, group = ri.panel(entries, sample)
     original = u.global_scores(panel)
     if sample in ("crisis", "archive", "regular"):
@@ -114,9 +118,9 @@ def evaluate(data, sample, entries, history, plans, series, *, years=gold.STARTS
     selected, table = net.prepare(original, pd.concat(history, ignore_index=True))
 
     def run(prepared, *args):
-        return joint.account(prepared, table, *args)
+        return account(prepared, table, *args)
 
-    result, checks, prepared = ledger.accounts("joint", entries, sample, group, original, selected, table,
+    result, checks, prepared = ledger.accounts(trial, entries, sample, group, original, selected, table,
                                                plans, series, make_account=run)
     ablation = []
     for key, args in checks:
@@ -124,7 +128,7 @@ def evaluate(data, sample, entries, history, plans, series, *, years=gold.STARTS
         ablation.append(dict(**key, rule="stock", **us.metrics(stock, key["capital"])))
         if key["sample"] == "frozen":
             freeze_cases(result, key["sample"], original, selected, table, prepared, group, args[1], args[-1],
-                         data, series, years)
+                         data, series, years, account=account)
     if ablation:
         result["ablation"] = pd.DataFrame(ablation)
     return result
@@ -146,9 +150,9 @@ def stress_checks(frame):
     return summary
 
 
-def audit(tables):
-    result = base.validation(tables, trial="joint")
-    ledger.check_positions(tables, "joint")
+def audit(tables, *, trial="joint"):
+    result = base.validation(tables, trial=trial)
+    ledger.check_positions(tables, trial)
     orders, labels, coverage = tables["scheduled"], tables["history"], tables["coverage"]
     if (not labels.maturity.lt(net.FREEZE).all() or not labels.date.lt(labels.maturity).all()
             or not labels.date.is_unique or not labels.date.is_monotonic_increasing
@@ -159,6 +163,13 @@ def audit(tables):
             or not orders.locked.between(0., 1.+1.e-10).all()
             or (orders.max_participation > np.where(orders.severe, .025, .05)+1.e-10).any()):
         raise ArithmeticError("Invalid investment limits")
+    if trial == "guarded":
+        if (not orders[["guard", "first_scale", "second_scale"]].apply(lambda v: v.between(0., 1.)).all().all()
+                or not orders.locked_shocks.between(0, 251).all() or not orders.first_shocks.between(0, 252).all()
+                or not orders[["postponed", "cancelled"]].ge(0.).all().all()):
+            raise ValueError("Invalid execution reserves")
+        result.update(postponed_orders=int(orders.postponed.gt(1e-10).sum()),
+                      reduced_second_orders=int(orders.cancelled.gt(1e-10).sum()))
     g = tables["restricted"]
     if sorted(zip(g.group, g.cost_bps)) != [(n, k) for n in range(crossfit.N_GROUPS) for k in (15, 50)]:
         raise ValueError("Missing security partitions")
@@ -176,23 +187,23 @@ def audit(tables):
     return result
 
 
-def finish(parts, history, output):
+def finish(parts, history, output, *, trial="joint"):
     tables = {k: pd.concat([p[k] for p in parts if k in p], ignore_index=True)
               for k in sorted(set().union(*parts))}
     tables["history"] = pd.concat(history, ignore_index=True)
     for name in ("restricted", "controls"):
         tables[name] = tables[name].rename(columns=lambda k: k.replace("stock_only", "without_repo"))
-    checks = audit(tables)
+    checks = audit(tables, trial=trial)
     base.save(tables, output)
     base.research.write_json(output/"validation.json", checks)
-    print("Joint", checks, flush=True)
+    print(trial, checks, flush=True)
 
 
-def study(data, output):
+def study(data, output, *, trial="joint"):
     plans, series = base.cash_plans(data), funds.read(data)
     parts, history = [], []
     for sample in net_study.ORDER:
-        result = evaluate(data, sample, ri.load(data, sample), history, plans, series)
+        result = evaluate(data, sample, ri.load(data, sample), history, plans, series, trial=trial)
         if result:
             parts.append(result)
-    finish(parts, history, output)
+    finish(parts, history, output, trial=trial)

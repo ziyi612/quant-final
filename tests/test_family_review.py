@@ -60,8 +60,9 @@ class ReviewTests(TestCase):
                                                cash=.05, interest=0., nav=nav, trading_cost=0.)))
         paths = {r: pd.concat(items, ignore_index=True) for r in review.RULES}
         summary, years, sensitivity = review.compare(paths, "bridge")
-        self.assertEqual(len(summary), 15)
-        self.assertEqual(len(years), 30)
+        self.assertEqual(len(summary), 21)
+        self.assertEqual(summary.reference.eq('joint').sum(), 3)
+        self.assertEqual(len(years), 42)
         self.assertTrue(summary.annual_log_gap.eq(0.).all())
         self.assertTrue(sensitivity.log_gap_without_best_year.eq(0.).all())
         paths["joint"].loc[0, "nav"] = 1.01

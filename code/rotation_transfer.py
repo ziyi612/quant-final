@@ -51,8 +51,8 @@ CAPITAL = 10_000_000_000
 VENUES = ("STK", "KSQ")
 
 
-def read_year(folder, year, fetch=False):
-    expected, rows, sessions = ARCHIVE[year]
+def read_year(folder, year, fetch=False, *, archive=ARCHIVE):
+    expected, rows, sessions = archive[year]
     file = folder/f"marcap-{year}.parquet"
     if fetch and not file.exists():
         folder.mkdir(parents=True, exist_ok=True)
@@ -92,8 +92,8 @@ def disappear(listed):
     return (last >= 0) & (t-last == 20)
 
 
-def load(folder, fetch=False):
-    records = [read_year(folder, year, fetch) for year in ARCHIVE]
+def load(folder, fetch=False, *, archive=ARCHIVE):
+    records = [read_year(folder, year, fetch, archive=archive) for year in archive]
     codes = pd.Index(np.unique(np.concatenate([x.Code.unique() for x in records])))
     days = pd.DatetimeIndex(np.unique(np.concatenate([x.Date.unique() for x in records])))
     shape = len(days), len(codes)
@@ -132,11 +132,11 @@ class CrossSection:
     loading: float
 
 
-def observations(market, board):
+def observations(market, board, *, start="2018-01-01", months=96):
     days = market.days
     ends = np.flatnonzero(days.month[:-1] != days.month[1:])
-    sample = ends[days[ends+1] >= pd.Timestamp("2018-01-01")]
-    if len(sample) != 96 or sample[0] < 252:
+    sample = ends[days[ends+1] >= pd.Timestamp(start)]
+    if not months or len(sample) != months or sample[0] < 252:
         raise ValueError("Incomplete assessment dates")
     output = []
     for i in sample:
@@ -184,11 +184,11 @@ def labels(market, samples):
     return pd.DataFrame(result)
 
 
-def account(market, samples, rule, fee_bps, condition):
+def account(market, samples, rule, fee_bps, condition, *, band=.30, controller=None):
     """独立韩元账户。按前收盘金额下单，下一收盘按实际价格成交，再下一收盘补买。
     库存以下一收盘重新计价，每笔买卖均受同一信号日成交额上限及价格限制。
     """
-    if condition not in ("loss", "carry", "upside"):
+    if band not in (.15, .30) or condition not in ("loss", "carry", "upside"):
         raise ValueError("Unknown removal assumption")
     prices = np.ones(len(market.codes))
     held = np.zeros_like(prices)
@@ -207,9 +207,13 @@ def account(market, samples, rule, fee_bps, condition):
             target = np.zeros_like(held)
             target[s.ids[selected]] = .98*research.inverse_volatility_weights(s.volatility[selected], .02)
             limits = trade_limits(s.adv, CAPITAL, .05)
-            upper = np.full_like(held, 1.30)
+            upper = np.full_like(held, 1.+band)
+            if controller is not None:
+                target = controller.target(s.i, market.change[s.i-251:s.i+1], held, cash, target, limits, upper)
             order = execution.plan(held, cash, prices, target, limits, upper)
             buy = settlement.reserve_buy(order.buy, order.ceiling, cash, limits, fee)
+            if controller is not None:
+                buy = controller.resize(buy, held, cash, second=False)
             sell = np.minimum(order.sell, limits/order.ceiling)
         # 先固定订单，才读取下一天的成交情况。异常上涨的压力情景只削减盈利。
         r = market.change[i]
@@ -217,12 +221,12 @@ def account(market, samples, rule, fee_bps, condition):
         writes = market.lost[i] & (condition != "carry")
         removed = held[writes].sum()
         held[writes] = 0.
-        adjusted = np.where((r > .30) & (condition == "upside"), 1., relative)
+        adjusted = np.where((r > band) & (condition == "upside"), 1., relative)
         held *= adjusted
         pre = held.sum()+cash
         live = market.available[i] & ~writes
-        can_buy = live & (r < .298)
-        can_sell = live & (r > -.298) & (relative <= 1.30)
+        can_buy = live & (r < band-.002)
+        can_sell = live & (r > -band+.002) & (relative <= 1.+band)
         bought = sold = participation = 0.
         if i in actions:
             fills, paid = settlement.match_buy(buy, relative, can_buy, fee)
@@ -233,6 +237,8 @@ def account(market, samples, rule, fee_bps, condition):
             first = paid+proceeds
             rest = np.maximum(order.buy-fills, 0.)*relative
             pending = settlement.reserve_buy(rest, upper, max(cash, 0.), limits-first, fee)
+            if controller is not None:
+                pending = controller.resize(pending, held, cash, second=True)
         elif i-1 in actions:
             _, paid = settlement.match_buy(pending, relative, can_buy, fee)
             held += paid
@@ -243,6 +249,8 @@ def account(market, samples, rule, fee_bps, condition):
                 raise ArithmeticError("Combined fill above participation")
             share = np.divide(total, limits, out=np.zeros_like(total), where=limits > 0)
             participation = float(share.max()*.05)
+            if controller is not None:
+                controller.measure(i, held, cash)
         cost = (bought+sold)*fee
         nav = cash+held.sum()
         if (not np.isfinite(nav) or nav <= 0 or cash < -1e-10 or (held < -1e-10).any()

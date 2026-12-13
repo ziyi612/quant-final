@@ -108,7 +108,7 @@ def scenarios(sample, *, trial="resilience"):
     if sample == "regular":
         yield "course", "2018-01-01", "2025-12-31"
         yield "bridge", "2020-01-01", "2021-12-31"
-        if trial in ("crossfit", "net", "joint"):
+        if trial in ("crossfit", "net", "joint", "guarded"):
             yield "frozen", "2020-01-01", "2025-12-31"
         yield "review", "2022-01-01", "2025-12-31"
         yield "development", "2016-02-01", "2019-12-31"
@@ -213,10 +213,10 @@ def controlled(data, sample, entries, reports, plans):
 
 
 def validation(tables, *, trial="resilience"):
-    if trial not in ("resilience", "rotation", "crossfit", "net", "joint"):
+    if trial not in ("resilience", "rotation", "crossfit", "net", "joint", "guarded"):
         raise ValueError("Unknown study")
     calendars = CALENDARS if trial == "resilience" else CALENDARS+("late",)
-    if trial in ("crossfit", "net", "joint"):
+    if trial in ("crossfit", "net", "joint", "guarded"):
         calendars = tuple(k for k in calendars if k != "crisis")
     rows = tables["comparisons"]
     accounts = tables["accounts"]
@@ -239,11 +239,11 @@ def validation(tables, *, trial="resilience"):
     tape = tables["coverage"]
     if trial == "resilience":
         decisions = tables["risk"].date
-    elif trial in ("net", "joint"):
+    elif trial in ("net", "joint", "guarded"):
         decisions = tables["scheduled"].signal_date
     else:
         decisions = tables["forecasts" if trial == "crossfit" else "style"].signal_date
-    if trial not in ("net", "joint") and not tape.minimum_lag_days[tape.reports > 0].gt(0).all():
+    if trial not in ("net", "joint", "guarded") and not tape.minimum_lag_days[tape.reports > 0].gt(0).all():
         raise ValueError("Disclosure used before publication")
     if (not tape.signal_date.dt.year.le(2025).all() or not tables["daily"].date.dt.year.le(2025).all()
             or not decisions.dt.year.le(2025).all()):
@@ -252,7 +252,7 @@ def validation(tables, *, trial="resilience"):
     overlap = len(dates["regular"] & dates["eighth"])
     main = checks[checks["sample"].isin(["course", "review", "bridge", "frozen"])]
     additional = ["crisis", "eighth", "eighth_review", "late", "late_review"]
-    if trial in ("crossfit", "net", "joint"):
+    if trial in ("crossfit", "net", "joint", "guarded"):
         additional.append("fourth")
     outside = checks[checks["sample"].isin(additional)]
     gains = (checks.annualized_return_change > 0) & (checks.sharpe_rf0_change > 0)

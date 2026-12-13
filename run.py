@@ -8,12 +8,15 @@
 """沪深多因子回测。安装上列依赖后在项目根目录运行 python run.py，无需联网获取行情。
 
 python run.py --core-only         只复算沪深核心对照，输出 results_core/study_overview.csv
+python run.py --guarded           复验成交偏离的事前防护，见 results_guarded/validation.json
 python run.py --joint             复验股票与黄金、国债共用风险预算，见 results_joint/validation.json
 python run.py --net               复验股票交易成本、持仓和组合风险的联合约束，见 results_net/validation.json
 python run.py --crossfit          复验按证券与年份隔离的学习排序，见 results_crossfit/validation.json
 python run.py --rotation          复验独立选股、风格轮换与股基共用账户，见 results_rotation/validation.json
 python run.py --resilience        复验财报与量价选股、逐日风控及异日交易，见 results_resilience/validation.json
-python code/family_review.py      按默认目录读以上五项结果，检查重复比较和收益集中程度
+python code/family_review.py      按默认目录读以上六项结果，检查重复比较和收益集中程度
+python code/new_listings.py       只买校准结束后出现的新代码，复验更严格的成交限制
+python code/guard_transfer.py -h   可选的韩国历史复验，另需 pyarrow 和指定版本的外部行情
 python run.py --unified           复验沪深及创业板共用现金的组合，见 results_unified/validation.json
 python run.py --sweep             复验股票账户的逆回购、佣金和结算压力，见 results_sweep/validation.json
 python run.py --ownership         复验不同持有期浮盈比例和仓位恢复，见 results_ownership/validation.json
@@ -149,6 +152,7 @@ def main() -> None:
     parser.add_argument("--capacity-stress", action="store_true", help="只检验起始资金与冲击成本")
     parser.add_argument("--generalization", action="store_true", help="在三个股票池逐年重开账户，分解选股与仓位贡献")
     parser.add_argument("--stability", action="store_true", help="比较风格权重、尾部损失和交易成本")
+    parser.add_argument("--guarded", action="store_true", help="调仓、首次买入和补单前预留成交风险")
     parser.add_argument("--joint", action="store_true", help="股票与防御资产共用风险预算，含异期金价压力测试")
     parser.add_argument("--net", action="store_true", help="纯股票与现金账户，按交易费用、历史风险和流动性构建持仓")
     parser.add_argument("--crossfit", action="store_true", help="按证券分组，冻结 2020 年以后的模型权重")
@@ -174,7 +178,7 @@ def main() -> None:
     python = [sys.executable, "-B"]
     data = args.data_dir or project / "data"
     experiments = (args.breadth, args.intramonth, args.neighbors, args.inventory, args.reserve, args.priority, args.dollars, args.ownership,
-                   args.sweep, args.unified, args.resilience, args.rotation, args.crossfit, args.net, args.joint)
+                   args.sweep, args.unified, args.resilience, args.rotation, args.crossfit, args.net, args.joint, args.guarded)
     if any(experiments):
         if (sum(experiments) > 1 or args.pressure or args.regime
                 or args.stability or args.generalization or args.core_only
@@ -182,7 +186,10 @@ def main() -> None:
             parser.error("Choose one study with its fixed comparison settings")
         sys.dont_write_bytecode = True
         sys.path.insert(0, str(code))
-        if args.joint:
+        if args.guarded:
+            from joint_study import study
+            study(data, args.output_dir or project/"results_guarded", trial="guarded")
+        elif args.joint:
             from joint_study import study
             study(data, args.output_dir or project/"results_joint")
         elif args.net:

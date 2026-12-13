@@ -133,7 +133,7 @@ class FundBudget:
 
 
 def account(prepared, group, state, start, end, capital, fee, severe, rates=None, *,
-            defensive=True, model="rotation", joint=None):
+            defensive=True, model="rotation", joint=None, buy_policy=None):
     (b, main, mid, fs, px), series = prepared
     spec, _, by = breadth.settings("ordered", fee, state)
     quotas = []
@@ -161,7 +161,7 @@ def account(prepared, group, state, start, end, capital, fee, severe, rates=None
                backtest_end=end)
     track = reserve.Book() if joint is None else joint
     budget = FundBudget(series, defensive) if joint is None else joint
-    bids = priority.Bids(priority=True, narrow=False, with_funds=True)
+    bids = priority.Bids(priority=True, narrow=False, with_funds=True) if buy_policy is None else buy_policy
     d, t, final = settlement.replay(b, schedule, fs, spec, cfg, px, "next_close" if severe else "next_open",
                                      opening_positions=track, target_rule=budget, buy_policy=bids)
     interest = np.zeros(len(d))
