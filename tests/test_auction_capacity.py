@@ -110,7 +110,7 @@ class CapacityTests(TestCase):
 
     def test_bundled_settlement_only_input(self):
         tape = ac.read(Path(__file__).resolve().parents[1]/"data")
-        self.assertEqual((len(tape.days), len(tape.codes), len(tape.index)), (3254, 3224, 592035))
+        self.assertEqual((len(tape.days), len(tape.codes), len(tape.index)), (3184, 3625, 455541))
         self.assertEqual(tape.days[[0, -1]].tolist(), list(pd.to_datetime(["2011-01-04", "2025-12-31"])))
         self.assertFalse((tape.flags[tape.lot == 0.] != 0).any())
         self.assertTrue((tape.flags[tape.lot > 0.] > 0).all())

@@ -110,7 +110,8 @@ class SaleTrials(TestCase):
         data = Path(__file__).resolve().parents[1]/"data"
         main, supplement = ac.read(data), ac.read(data, clearance.FILE)
         tape = clearance.combine(main, supplement)
-        self.assertEqual(len(supplement.index), 354239)
+        self.assertEqual(len(supplement.index), 464318)
+        self.assertEqual((len(tape.days), len(tape.codes), len(tape.index)), (3623, 3626, 919859))
         self.assertEqual(len(tape.index), len(main.index)+len(supplement.index))
         self.assertEqual(tape.days[0], pd.Timestamp("2011-01-04"))
         self.assertEqual(tape.days[-1], pd.Timestamp("2025-12-31"))
