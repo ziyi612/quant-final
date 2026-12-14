@@ -139,7 +139,7 @@ class Proceeds(Remainder):
 
 
 def trial(book, plan, job, tape, level, arm, prices, *, inventory=None, on_openings=None, cents=True,
-          explain=False, enabled=True, funds=None):
+          explain=False, enabled=True, funds=None, capture=None):
     if arm not in RULES:
         raise ValueError("Unknown execution schedule")
     venue = bar_execution.Session(tape, execution.LEVELS[level], last=False, retry_sales=arm != "guarded",
@@ -152,7 +152,7 @@ def trial(book, plan, job, tape, level, arm, prices, *, inventory=None, on_openi
     tracker = cls(book[-1], venue, arm in ("week", "proceeds"))
     d, stats, events, pending = execution.trial(*book, None, plan, job, level, arm, venue=venue, tracker=tracker,
                                                 inventory=inventory, on_openings=on_openings,
-                                                explain=explain, enabled=enabled)
+                                                explain=explain, enabled=enabled, capture=capture)
     if prices is not None:
         if prices.count != events.filled_bars.sum():
             raise ArithmeticError("Inconsistent settlement price counts")

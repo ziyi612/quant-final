@@ -95,7 +95,7 @@ def jobs(sample):
 
 
 def trial(pool, table, group, state, inputs, tape, plan, job, level, rule, *,
-          inventory=None, complete=False, venue=None, explain=False, tracker=None, on_openings=None, enabled=True):
+          inventory=None, complete=False, venue=None, explain=False, tracker=None, on_openings=None, enabled=True, capture=None):
     if enabled is not True and rule != "guarded":
         raise ValueError("Use the two-session control for asset exclusion")
     label, start, end, capital, fee, severe = job
@@ -105,7 +105,7 @@ def trial(pool, table, group, state, inputs, tape, plan, job, level, rule, *,
         pending = (Completing(inputs, auction, True) if rule == "completion" or complete else
                    Tracker(inputs, auction, rule in ("exit", "earnings")))
     if inventory is None and rule in ("all_starts", "exit_budget", "elastic"):
-        if explain or on_openings is not None:
+        if explain or on_openings is not None or capture is not None:
             raise ValueError("Pass the inventory policy explicitly to retain attribution")
         if rule == "elastic":
             d, t, _, obs = elastic.account(pool, table, group, state, job, inputs, plan, rule,
@@ -122,7 +122,7 @@ def trial(pool, table, group, state, inputs, tape, plan, job, level, rule, *,
             ranking = Ranking()
         d, t, e = study.original(pool, table, group, state, start, end, capital, fee, severe, plan, enabled,
                                  auction=auction, sales=pending, inventory=inventory, ranking=ranking, explain=explain,
-                                 on_openings=on_openings)
+                                 on_openings=on_openings, capture=capture)
     if (d[["small", "small_two", "stock"]].isna().any().any() or (d.small < -1.e-10).any()
             or (d.small > d.small_two+1.e-10).any() or (d.small_two > d.stock+1.e-10).any()
             or d.cash.min() < -1.e-10 or (t.risk_excess > 1.e-10).any()

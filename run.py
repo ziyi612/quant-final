@@ -11,6 +11,7 @@
 十万元卖出共扣一百元。冲击、报价和参与率另作成交压力检验，不改变费率。
 回购按出借本金收一次，期权按实际权利金或行权收入计。产品费单列。
 
+雪球组合用 python run.py --xueqiu 复算，输出 results_xueqiu/latest.csv 和独立净值。
 常用入口。默认运行课程实验，--guarded 是当前研究参照，--minute 与 --depth 用独立账户检验成交和退出能力。
 其余研究不改动默认参数，未通过对照的结果不自动升为当前策略。
 
@@ -233,6 +234,7 @@ def main() -> None:
     parser.add_argument("--benchmark-path", type=Path, help="可选的沪深 300 收盘价文件")
     parser.add_argument("--output-dir", type=Path, help="本地计算结果的保存目录")
     parser.add_argument("--practical", action="store_true", help="用离线五分钟报价对比分段执行和尾盘执行，逐日核对账户损益")
+    parser.add_argument("--xueqiu", action="store_true", help="复算雪球沪深组合，含两只ETF在内最多30只")
     parser.add_argument("--carry", action="store_true", help="跨越分时数据分界，保持同一账户并复验六年风险与成交")
     parser.add_argument("--risk-transfer", action="store_true", help="将冻结的风险预报直接用于 IWM 和 SPY")
     parser.add_argument("--risk-action", action="store_true", help="对照日线与盘中风险预报的实际减仓效果")
@@ -288,7 +290,7 @@ def main() -> None:
     experiments = (args.breadth, args.intramonth, args.neighbors, args.inventory, args.reserve, args.priority, args.dollars, args.ownership,
                    args.sweep, args.unified, args.resilience, args.rotation, args.crossfit, args.net, args.joint, args.guarded,
                    args.balanced, args.cushion, args.diversified, args.matched, args.reallocate, args.earnings,
-                   args.invariant, args.expiry, args.losses, args.swaps, args.elastic, args.marginal, args.practical, args.order_window, args.funded, args.minute, args.depth, args.past, args.horizon, args.flow, args.risk_forecast, args.risk_action, args.risk_transfer, args.carry)
+                   args.invariant, args.expiry, args.losses, args.swaps, args.elastic, args.marginal, args.practical, args.order_window, args.funded, args.minute, args.depth, args.past, args.horizon, args.flow, args.risk_forecast, args.risk_action, args.risk_transfer, args.carry, args.xueqiu)
     if any(experiments):
         if (sum(experiments) > 1 or args.pressure or args.regime
                 or args.stability or args.generalization or args.core_only
@@ -305,6 +307,11 @@ def main() -> None:
                 import expiry_study
                 external = expiry_study.load(data)
             study(data, args.output_dir or project/("results_"+rule), rule=rule, external=external)
+        elif args.xueqiu:
+            import xueqiu
+            from threadpoolctl import threadpool_limits
+            with threadpool_limits(limits=1, user_api="blas"):
+                xueqiu.run(data, args.output_dir or project/"results_xueqiu")
         elif args.carry:
             import carry_study
             from threadpoolctl import threadpool_limits
