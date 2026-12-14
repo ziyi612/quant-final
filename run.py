@@ -43,6 +43,7 @@ python code/order_review.py       读取上一项结果，逐年剔除并在同�
 python code/cash_protection.py --intraday    在 --order-window 的两日账户上重算现金和保护
 python run.py --practical         按分时成交限制复算，见 results_bars/accounts.csv 与 differences.csv
 python run.py --core-only         只复算沪深核心对照，输出 results_core/study_overview.csv
+python run.py --alpha101          Alpha101 量价因子扩展实验，输出 results_alpha101/validation.json
 python run.py --guarded           复验目前保留的策略，见 results_guarded/validation.json
 python code/risk_watch.py         根据实际成交，将每日仓位与两套历史风险限额比较
 python code/risk_response.py      对参照组重算同日风险并复验三种实际减仓方式
@@ -284,11 +285,33 @@ def main() -> None:
     parser.add_argument("--regime", action="store_true", help="检验短期广度在不同趋势下的仓位和跨期表现")
     parser.add_argument("--with-figures", action="store_true")
     parser.add_argument("--legacy-limits", action="store_true")
+    parser.add_argument("--alpha101", action="store_true",
+                        help="Alpha101 量价因子扩展实验，见 results_alpha101/validation.json")
     args = parser.parse_args()
     code = project / "code"
     output = args.output_dir or project / ("results_legacy" if args.legacy_limits else "results")
     python = [sys.executable, "-B"]
     data = args.data_dir or project / "data"
+    if args.alpha101:
+        if (args.breadth or args.intramonth or args.neighbors or args.inventory or args.reserve
+                or args.priority or args.dollars or args.ownership or args.sweep or args.unified
+                or args.resilience or args.rotation or args.crossfit or args.net or args.joint
+                or args.guarded or args.balanced or args.cushion or args.pressure or args.regime
+                or args.stability or args.generalization or args.core_only or args.capacity_stress
+                or args.legacy_limits or args.with_figures):
+            parser.error("Choose one study with its fixed comparison settings")
+        sys.dont_write_bytecode = True
+        alpha_output = args.output_dir or project / "results_alpha101"
+        command = [*python, str(code / "alpha101.py"), "--data-dir", str(data),
+                   "--output-dir", str(alpha_output)]
+        if args.config:
+            command += ["--config", str(args.config)]
+        if args.benchmark_path:
+            command += ["--benchmark-path", str(args.benchmark_path)]
+        subprocess.run(command, check=True)
+        print(f"Alpha101 results saved to {alpha_output.resolve()}")
+        return
+
     experiments = (args.breadth, args.intramonth, args.neighbors, args.inventory, args.reserve, args.priority, args.dollars, args.ownership,
                    args.sweep, args.unified, args.resilience, args.rotation, args.crossfit, args.net, args.joint, args.guarded,
                    args.balanced, args.cushion, args.diversified, args.matched, args.reallocate, args.earnings,
