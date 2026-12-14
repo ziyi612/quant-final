@@ -11,39 +11,86 @@ daily.csv 独立记账，第一笔从现金开始，目标产生后最早在下�
 黄金基金。两只基金及股票总额按最接近的整数百分点取整，超额先缩股票，不借款。
 建仓与调仓按模拟盘的比例委托，不模拟整手或实际排队。日线涨跌停、停牌、退市约束
 沿用研究配置，无法卖出的旧仓继续占位，次日重试；未买入部分留现金，不追买。
-基金分红单列，不再投资。现金不计息，成交按买卖各万五。源账户的分时成交量约束
-影响选股，跟踪账户只用日线撮合，不能用其收益推断大额资金的成交能力或平台净值。
+基金分红单列，不再投资。现金不计息，成交按买卖各万五。源账户为历史日线 Guarded，
+保留其日成交额、涨跌停和风险预算，不把一亿元分时账户的部分成交当成雪球选股信号。不能用日线回测推断实盘大额成交能力。
+
+python run.py --xueqiu-compare 在相同的30只上限下复验五个既有方案，另存 comparison.csv
+及 rolling.csv。以 2020 至 2025 年两套调仓日历的滚动三年一致性、收益、夏普及回撤
+比较，不按近期损益自动选模。分时 Guarded 为原雪球对照，depth 是分时五日退出约束，
+exit_budget 与 elastic 是日线退出限额及弹性候补。2026 年仅列对照，不进入滚动选择。
 """
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 
+import balanced_study
 import fund_follow as follow
 import research
 from trading_cost import BPS, RATE, check_costs
 
 
-def reference(data, recent):
-    """复用一亿元、成交量上限 1% 的 guarded 参照账户，不读取已生成的结果表。"""
+# 固定采用日线 Guarded，不随最新涨跌或参数试验自动切换。
+PRIMARY = "guarded_daily"
+BASE = "guarded_minute"
+RULES = (PRIMARY, BASE, "depth", "exit_budget", "elastic")
+
+
+def sources(data, compare):
+    """日历各自从现金开始。提前结束迭代，避免为默认入口构造不需要的错位日历。"""
+    for book, plan, job in follow.carry_study.histories(data, primary=not compare):
+        if job[0] not in ("frozen", "jitter_frozen") or job[3:] != (100_000_000, BPS, False):
+            continue
+        yield "history" if job[0] == "frozen" else "shifted", book, plan, job
+        if not compare or job[0] == "jitter_frozen":
+            break
+    for book, plan, job in follow.study.forward(data):
+        if job[3:] == (100_000_000, BPS, False):
+            yield "forward", book, plan, job
+            return
+    raise ValueError("Missing reference account")
+
+
+def execution_inputs(data, recent):
     if recent:
-        base, _ = follow.carry_inputs.part(data, "recent")
+        base, table = follow.carry_inputs.part(data, "recent")
         market = follow.minute_inputs.read(data, known=base, files=follow.FILES[:2])
-        cases = follow.study.forward(data)
+        capacity = follow.response_inputs.append(table, follow.depth_inputs.read(data, follow.FILES[2]))
     else:
-        market, _ = follow.carry_inputs.read(data)
-        cases = follow.carry_study.histories(data, primary=True)
-    book, plan, job = next(case for case in cases if case[2][3:] == (100_000_000, BPS, False))
-    b, funds = book[0][0][0], book[0][1]
-    dealer = follow.fund_trades.Dealer(follow.fund_trades.read(data), b, job[3], "one", "average",
-                                      "quarter" if recent else "daily")
+        market, capacity = follow.carry_inputs.read(data)
+    return market, capacity, follow.fund_trades.read(data)
+
+
+def reference(book, plan, job, rule=PRIMARY, inputs=None):
+    """只改变跟踪的源账户。所有候选在雪球层共用同一日期顺序、持仓与成交规则。"""
+    if rule not in RULES or job[3:] != (100_000_000, BPS, False):
+        raise ValueError("Unknown strategy or capital and fees")
+    pool, table, group, state, signals = book
+    b, funds = pool[0][0], pool[1]
     opening, closing = [], []
-    path, _, orders, _ = follow.depth.orders.trial(
-        book, plan, job, market.tape, "one", "guarded", market, funds=dealer,
-        on_openings=lambda _, units: opening.append(units), capture=closing.append)
+    trace = dict(on_openings=lambda _, units: opening.append(units), capture=closing.append)
+    if rule in (PRIMARY, "exit_budget", "elastic"):
+        # original 是带每日持股记录的 Guarded。闲置资金不做逆回购，利息不影响选股。
+        policy = follow.study.inventory(book, job, "guarded" if rule == PRIMARY else rule)
+        path, tickets, _ = balanced_study.original(
+            pool, table, group, state, *job[1:], None, True, inventory=policy, **trace)
+        orders = pd.DataFrame(dict(date=tickets[["date", "completion"]].to_numpy().ravel(),
+                                   stage=["first", "next_close"]*len(tickets)))
+    else:
+        market, capacity, quotes = inputs
+        policy = None
+        if rule == "depth":
+            desk = follow.depth.exit_depth.Desk(capacity, b, signals, "one", job[-1])
+            policy = follow.depth.inventory(book, job, desk, rule)
+        dealer = follow.fund_trades.Dealer(quotes, b, job[3], "one", "average",
+                                          "quarter" if job[0] == "extension" else "daily")
+        path, _, orders, _ = follow.depth.orders.trial(
+            book, plan, job, market.tape, "one", "guarded", market, funds=dealer,
+            inventory=policy, **trace)
     check_costs(path)
     units = np.vstack([opening[0][1:], closing[0][:-2]])
-    return b, funds, path, orders, units, book[-1].status
+    return b, funds, path, orders, units, signals.status
+
 
 BOARDS = (("0", "SZ_main"), ("3", "ChiNext"), ("60", "SH_main"), ("68", "STAR"))
 ETF = ("518880.SH", "511010.SH")
@@ -117,6 +164,7 @@ def execute(value, cash, goal, buyable, sellable):
     cash -= buys.sum()*(1+RATE)
     pending = (~sellable) & (remaining > goal)
     return remaining+buys, cash, buys.sum(), sales.sum(), pending
+
 
 def replay(b, funds, path, orders, units, status):
     dates = path.index
@@ -196,19 +244,49 @@ def metrics(nav):
                 sharpe_rf0=np.sqrt(252)*returns.mean()/returns.std(ddof=1) if returns.std() else np.nan)
 
 
-def run(data, output):
-    accounts, daily, targets = [], [], []
-    for recent in (False, True):
-        d, weights, latest = replay(*reference(data, recent))
-        sample = "forward" if recent else "history"
-        daily.append(d.assign(sample=sample))
-        targets.append(weights.assign(sample=sample))
-        for name, wealth in (("xueqiu", d.nav), ("reference", d.reference_nav)):
-            accounts.append(dict(sample=sample, account=name, **metrics(wealth)))
+def windows(nav):
+    """逐月移动三年。首月从初始现金计，期中从上月末计，区间彼此重叠。"""
+    levels = nav.resample("ME").last()
+    if levels.isna().any() or len(levels) < 36:
+        raise ValueError("Incomplete monthly calendar")
+    return (levels/levels.shift(36, fill_value=1.)-1).iloc[35:]
+
+
+def run(data, output, *, compare=False):
+    accounts, daily, targets, scores, rolling = [], [], [], [], []
+    seen = []
+    for sample, book, plan, job in sources(data, compare):
+        seen.append(sample)
+        inputs = execution_inputs(data, sample == "forward") if compare else None
+        series = {}
+        for rule in (RULES if compare else (PRIMARY,)):
+            d, weights, current = replay(*reference(book, plan, job, rule, inputs))
+            if rule == PRIMARY and sample != "shifted":
+                daily.append(d.assign(sample=sample))
+                targets.append(weights.assign(sample=sample))
+                if sample == "forward":
+                    latest = current
+                for name, wealth in (("xueqiu", d.nav), ("reference", d.reference_nav)):
+                    accounts.append(dict(sample=sample, account=name, strategy=rule, **metrics(wealth)))
+            if compare:
+                scores.append(dict(sample=sample, strategy=rule, **metrics(d.nav)))
+                if sample != "forward":
+                    series[rule] = windows(d.nav)
+        if series:
+            frame = pd.DataFrame(series)
+            if frame.isna().to_numpy().any() or len(frame) != 37:
+                raise ValueError("Unmatched evaluation dates")
+            rolling.append(frame.rename_axis("month_end").reset_index().assign(sample=sample))
+        del inputs, book
+    if seen != (["history", "shifted", "forward"] if compare else ["history", "forward"]):
+        raise ValueError("Unexpected evaluation calendars")
     output.mkdir(parents=True, exist_ok=True)
     summary = pd.DataFrame(accounts)
-    for name, frame in (("accounts", summary), ("daily", pd.concat(daily).reset_index()),
-                        ("targets", pd.concat(targets, ignore_index=True)), ("latest", latest)):
+    files = dict(accounts=summary, daily=pd.concat(daily).reset_index(),
+                 targets=pd.concat(targets, ignore_index=True), latest=latest)
+    if compare:
+        files.update(comparison=pd.DataFrame(scores), rolling=pd.concat(rolling, ignore_index=True))
+    for name, frame in files.items():
         frame.to_csv(output/(name+".csv"), index=False, float_format="%.12g")
     print(summary.to_string(index=False))
     print(latest.to_string(index=False))

@@ -28,6 +28,51 @@ class XueqiuTest(unittest.TestCase):
                 self.assertLessEqual(len(equities), 28)
                 self.assertTrue(equities.isin([1, 2]).all())
 
+    def test_rolling_uses_month_start_capital(self):
+        dates = pd.date_range("2020-01-31", periods=72, freq="ME")
+        path = pd.Series(1.01**np.arange(1, 73), index=dates)
+        windows = x.windows(path)
+        self.assertEqual(len(windows), 37)
+        self.assertEqual(windows.index[0], dates[35])
+        np.testing.assert_allclose(windows, 1.01**36-1)
+        with self.assertRaises(ValueError):
+            x.windows(path.drop(dates[15]))
+
+    def test_comparison_does_not_select_by_recent_return(self):
+        from contextlib import redirect_stdout
+        import io
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        def sources(data, compare):
+            for sample in ("history", "shifted", "forward"):
+                if compare or sample != "shifted":
+                    yield sample, sample, None, None
+
+        def fake(sample, rule):
+            start, size = ("2026-01-31", 11) if sample == "forward" else ("2020-01-31", 72)
+            dates = pd.date_range(start, periods=size, freq="ME", name="date")
+            nav = np.linspace(1., 1.05 if rule == "guarded_daily" else 2., size)
+            d = pd.DataFrame(dict(nav=nav, reference_nav=nav), index=dates)
+            target = pd.DataFrame([dict(code=rule, date=dates[-1], percent=100)])
+            return d, target, target
+
+        with (TemporaryDirectory() as folder, patch.object(x, "sources", sources),
+              patch.object(x, "execution_inputs", return_value=None),
+              patch.object(x, "reference", side_effect=lambda book, plan, job, rule, inputs: (book, rule)),
+              patch.object(x, "replay", fake), redirect_stdout(io.StringIO())):
+            out = Path(folder)
+            x.run(None, out)
+            first = (out/"latest.csv").read_bytes()
+            x.run(None, out, compare=True)
+            self.assertEqual(first, (out/"latest.csv").read_bytes())
+            self.assertEqual(pd.read_csv(out/"latest.csv").code.item(), "guarded_daily")
+            rolling = pd.read_csv(out/"rolling.csv")
+            self.assertEqual(len(rolling), 74)
+            self.assertFalse(rolling.month_end.str.startswith("2026").any())
+            self.assertEqual(len(pd.read_csv(out/"comparison.csv")), 15)
+
     def test_locked_slot(self):
         value = np.r_[np.full(28, .02), 0., 0., 0.]
         can = np.ones(len(value), bool)
