@@ -88,6 +88,8 @@ class RiskTest(TestCase):
 
     def test_scenarios(self):
         jobs = [job for kind in study.CALENDARS for job in study.jobs(kind)]
-        self.assertEqual(len(set(jobs)), 65)
-        self.assertEqual(sum(j[0] == "rolling" for j in jobs), 12)
+        self.assertEqual(len(set(jobs)), 39)
+        self.assertEqual({j[4] for j in jobs}, {5})
+        self.assertTrue(all(j[3] == (300_000_000 if j[5] else 100_000_000) for j in jobs))
+        self.assertEqual(sum(j[0] == "rolling" for j in jobs), 6)
         self.assertTrue(all(j[2] < "2026" for j in jobs))

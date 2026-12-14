@@ -15,6 +15,8 @@ from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
+from trading_cost import BPS
+
 import numpy as np
 import pandas as pd
 
@@ -201,7 +203,7 @@ def audit(root, expected, params):
     old = pd.read_csv(root/"settlement_daily.csv", parse_dates=["date"])
     later = pd.read_csv(root/"followup_daily.csv", parse_dates=["date"])
     original = pd.concat([old, later[later.coverage.eq("as_observed")].assign(market="sz")])
-    original = original[original.cost_bps.eq(15) & original.execution.eq("next_open")
+    original = original[original.cost_bps.eq(BPS) & original.execution.eq("next_open")
                         & original.strategy.isin([CANDIDATE, CONTROL])]
     reference = dict(iter(original.groupby(keys[:3])))
     paths = dict(iter(daily.groupby(keys)))

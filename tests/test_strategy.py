@@ -58,7 +58,7 @@ class TradingTests(unittest.TestCase):
                                    "signal_date": pd.Timestamp(AS_OF)})
             check_forward(path, {"test": basket}, engine.DEFAULT_CONFIG, root)
             results = pd.read_csv(root / "forward_nav.csv")
-            expected = 1 - .5 * .0015
+            expected = 1 - .5 * .0005
             np.testing.assert_allclose(results.test, [expected, expected+.5*.02])
             np.testing.assert_allclose(results.benchmark, [1., 1.03])
 

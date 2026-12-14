@@ -8,11 +8,11 @@
 ordered_monthly 为前轮 ordered，候选 ordered_trigger 为同时采用两项改变。
 raise_only 和 cut_only 是看到开发结果后追加的单向拆解，不作为独立候选。
 所有账户共用风险警示和成交口径。月中只有完整信号后才能成交，原仓和到账现金连续结转。
-月末比较见 --breadth。这里的 tight 同时使用三亿元、2.5% ADV、延迟补单、50 基点和平方根冲击，
+月末比较见 --breadth。这里的 tight 同时使用三亿元、2.5% ADV、延迟补单和平方根冲击，
 仍采用两套日历共同具备的涨跌停代理，未使用只覆盖月末的分位价格遮罩。
 换手为按自然月平均。回撤为负，尾部损失为正。收益对照计入交易成本，产品费另列。
 2018–25 月末和月中皆已研究，早期股价与旧回测重合，各三年起点也重叠。海外仅测仓位，
-无完整估值和成交状态。半月篮子和月度篮子按各自持有期双边计费，不可视作实盘。
+无完整估值和成交状态。半月和月度篮子按目标仓位预留双边费用，不可视作实盘。
 omissions 在已实现收益序列上做删减，不重置后续持仓。intervals 同步重采样连续月块，
 覆盖表内比较，未校正此前策略探索。未通过验收的结果也完整保留。
 """
@@ -23,6 +23,8 @@ from itertools import product
 
 import numpy as np
 import pandas as pd
+
+from trading_cost import BPS, COSTS, RATE
 
 import breadth
 import pressure_study as ps
@@ -155,13 +157,13 @@ def pool(args):
     data, market = args
     panels, stats = setup(data, market)
     accounts, changes, visits, daily, factors, tracking = [], [], [], [], [], []
-    trials = list(product(ps.periods(market, "regular"), ps.h.COSTS))
-    trials.append((("tight", *ps.p.PERIODS["course"]), 50))
+    trials = list(product(ps.periods(market, "regular"), COSTS))
+    trials.append((("tight", *ps.p.PERIODS["course"]), BPS))
     for (sample, start, end), fee in trials:
         key = dict(market=market, sample=sample, start_year=int(start[:4]), cost_bps=fee)
         outcomes = {}
         for arm in ARMS+(EXTRA if sample not in ("launch", "tight") else ()):
-            trace = [] if sample == "course" and fee == 15 else None
+            trace = [] if sample == "course" and fee == BPS else None
             row, d, t = replay(panels, stats, arm, fee, start, end, severe=sample == "tight", trace=trace)
             if trace is not None:
                 b, regular, mid, fs, px = panels[-1]
@@ -187,7 +189,7 @@ def pool(args):
 def criteria(results, launches, probes):
     """2018–2025 是开发期。其他账户用于验证，失败也按同一指标输出。"""
     tests = {}
-    strict = probes[~probes.gaps & probes.cost_bps.eq(15)]
+    strict = probes[~probes.gaps & probes.cost_bps.eq(BPS)]
     for ref in REFERENCES:
         z = results[results.reference.eq(ref)]
         cold = strict[strict.reference.eq(ref)]
@@ -195,7 +197,7 @@ def criteria(results, launches, probes):
             raise ValueError("Incomplete international verification")
         beat = (cold.mean_change > 0) & (cold.zero_change >= 0) & (cold.tail_change <= 0)
         tests[ref+"_overseas"] = bool(beat.sum() >= 3)
-        for fee in ps.h.COSTS:
+        for fee in COSTS:
             subset = z[z.cost_bps.eq(fee)]
             warm = subset[subset["sample"].eq("course")]
             old = subset[subset["sample"].isin(["earlier", "past"])]
@@ -217,14 +219,16 @@ def criteria(results, launches, probes):
 
 
 def probe_returns(monthly, left, right, arm, fee):
-    """仓位模块的配对检验。每个独立篮子预留双边费用。月中未触发时保留原篮子。"""
+    """仓位模块的配对检验。每个独立篮子按目标仓位预留双边万五费用。月中未触发时保留原篮子。"""
     if arm not in ARMS:
         raise ValueError("Unknown sizing rule")
     col = "ordered" if arm.startswith("ordered") else "base"
     a = left[col].to_numpy()
     b = right[col].to_numpy()
     changed = (right.can_trade.to_numpy() & (np.abs(b-a) >= .25) & (arm in ("trigger", TRIAL)))
-    rate = 2*fee/10000
+    if fee != BPS:
+        raise ValueError(f"Trading cost is fixed at {BPS} bps per fill")
+    rate = 2*RATE
     output = []
     for field in ("ret", "ret_zero"):
         full = a*(monthly[field].to_numpy()-rate)
@@ -253,7 +257,7 @@ def external(data):
                 raise ValueError("Mismatched first decision")
         if not np.array_equal(whole.exit, second.exit):
             raise ValueError("Mismatched basket exit")
-        for fee in ps.h.COSTS:
+        for fee in COSTS:
             candidate, zero, count = probe_returns(whole, first, second, TRIAL, fee)
             for ref in REFERENCES:
                 old, old_zero, n = probe_returns(whole, first, second, ref, fee)
@@ -276,7 +280,7 @@ def diagnostics(daily, *, trial=TRIAL, references=REFERENCES):
         if frame.isna().any().any() or days.sum()*len(frame.columns) != len(block):
             raise ValueError("Incomplete monthly returns")
         indices, gaps = [], []
-        for m, fee, ref in product(sorted(block.market.unique()), ps.h.COSTS, references):
+        for m, fee, ref in product(sorted(block.market.unique()), COSTS, references):
             before, after = (frame[m, fee, k].to_numpy() for k in (ref, trial))
             key = dict(market=m, cost_bps=fee, reference=ref, sample=sample)
             indices.append(key)
@@ -303,8 +307,8 @@ def study(data, output):
     controls = tables["accounts"]
     keys = ["market", "sample", "start_year", "cost_bps"]
     expected = {(m, sample, int(first[:4]), fee) for m in ps.p.MARKETS
-                for sample, first, _ in ps.periods(m, "regular") for fee in ps.h.COSTS}
-    expected.update((m, "tight", 2018, 50) for m in ps.p.MARKETS)
+                for sample, first, _ in ps.periods(m, "regular") for fee in COSTS}
+    expected.update((m, "tight", 2018, BPS) for m in ps.p.MARKETS)
     def valid_rules(part):
         expected_rules = ARMS if part["sample"].iat[0] in ("launch", "tight") else ARMS+EXTRA
         return set(part.rule) == set(expected_rules)
@@ -325,5 +329,5 @@ def study(data, output):
                          threshold=.25, rebalances=int(controls.rebalances.sum()), rows={k: len(v) for k, v in tables.items()},
                          inputs=[describe(data/(f+".npz")) for f in files], cutoff=str(ps.CUTOFF.date())))
     cols = ["market", "rule", "annualized_return", "sharpe_rf0", "max_drawdown", "worst_5pct_loss", "mean_turnover"]
-    print(controls.loc[controls["sample"].eq("course") & controls.cost_bps.eq(15), cols].round(5).to_string(index=False))
+    print(controls.loc[controls["sample"].eq("course") & controls.cost_bps.eq(BPS), cols].round(5).to_string(index=False))
     print("Research gates", decision, output)

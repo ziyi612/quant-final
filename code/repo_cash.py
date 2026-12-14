@@ -3,7 +3,7 @@
 T 日成交，M 是 T 加期限自然日当日或之后的首个交易日。实占天数是 M 与 T 的下一
 交易日之间的自然日差。按实占天数和 365 日计息。假定 M 开盘前本息可用于证券交易，
 延迟压力情形再等一个交易日。整十万元出借，单笔不超过一亿元，全期使用较严格的下单规模。
-客户佣金按下列公开费率上限建模，实际账户可能不同。资金只在到账时计收益，不复投利息。
+按作业固定成本收出借本金的万分之五，到期返还本金不重复收费。资金只在到账时计收益，不复投利息。
 https://www.sse.com.cn/aboutus/mediacenter/hotandd/c/c_20170519_4313753.shtml
 https://www.sse.com.cn/lawandrules/sselawsrules2025/bond/trading/currency/c/c_20250606_10781048.shtml
 https://www.xyzq.com.cn/xysec/info/article/23256702
@@ -12,12 +12,14 @@ https://www.sse.com.cn/disclosure/announcement/general/c/c_20200127_4991582.shtm
 """
 from __future__ import annotations
 
+from trading_cost import RATE
+
 import numpy as np
 import pandas as pd
 
 from repo_inputs import TERMS
 
-FEES = np.array([1, 2, 3, 4, 5])*1e-5
+FEES = np.full(len(TERMS), RATE)
 LOT = 100_000
 CEILING = 100_000_000
 

@@ -30,7 +30,7 @@ def buckets(s):
     return groups
 
 
-def select(scores, eligible, held, n, market, groups, fee, *, cushion=False):
+def select(scores, eligible, held, n, market, groups, fee, *, cushion=False, pair_fraction=None):
     """先扣换股成本。单市场最多一半名额，单组按方案限制，宁可空缺。"""
     if (not scores.shape == eligible.shape == held.shape == market.shape == groups.shape
             or n < 2 or fee < 0 or not np.isfinite(scores[eligible]).all()
@@ -44,6 +44,8 @@ def select(scores, eligible, held, n, market, groups, fee, *, cushion=False):
     cap = 3*n//5 if cushion else n//2
     for j in ids[np.argsort(-priority, kind="stable")]:
         a, b = market[j], groups[j]
+        if pair_fraction is not None and b <= 1 and size[0]+size[1] >= int(n*pair_fraction):
+            continue
         if exchange[a] >= n//2 or size[b] >= cap:
             continue
         names.append(j)
@@ -56,17 +58,24 @@ def select(scores, eligible, held, n, market, groups, fee, *, cushion=False):
 
 class Diversified(net.Policy):
     fraction = .5
+    pair_fraction = None
+
+    def group_limits(self, sizes):
+        for k in range(5):
+            yield sizes == k, self.fraction
+        if self.pair_fraction is not None:
+            yield (sizes >= 0) & (sizes <= 1), self.pair_fraction
 
     def upper_bounds(self, signal, idx, target, stranded, lo, hi):
         """按股票预算的指定比例封顶。先扣不能卖的部分，余量按逆波动比例给各股。"""
         limits = hi.copy()
-        for k in range(5):
-            mask = self.size[idx] == k
+        for members, fraction in self.group_limits(self.size):
+            mask = members[idx]
             if not mask.any():
                 continue
-            room = self.fraction*target.sum()-stranded[self.size == k].sum()
-            if room < hi[mask].sum():
-                limits[mask] = net.bounded(target[idx][mask], lo[mask], hi[mask], max(room, lo[mask].sum()))
+            room = fraction*target.sum()-stranded[members].sum()
+            if room < limits[mask].sum():
+                limits[mask] = net.bounded(target[idx][mask], lo[mask], limits[mask], max(room, lo[mask].sum()))
         return limits
 
 
@@ -206,7 +215,7 @@ class Controller(guarded.Guard):
             size = np.where(size < 0, self.groups, size)
         self.equity.size = size
         return select(score, eligible, held, n, group, self.equity.size[:-2], self.equity.fee,
-                      cushion=self.cushion is not None)
+                      cushion=self.cushion is not None, pair_fraction=self.equity.pair_fraction)
 
     def defensive_limits(self, room):
         return np.array([min(.10, room/(3 if self.cushion else 4)), min(.25, room/2)])
@@ -285,9 +294,8 @@ class Controller(guarded.Guard):
             weights = np.minimum(.02, self.active[:-2]*(desired/max(self.base, 1e-12)))
             demand = np.maximum(0., weights-held[:-2])
             demand[self.dealer.inputs.status[i] != 1] = 0.
-            for k in range(5):
-                names = self.groups[:-2] == k
-                room = max(0., self.equity.fraction*desired-held[:-2][names].sum())
+            for names, fraction in self.equity.group_limits(self.groups[:-2]):
+                room = max(0., fraction*desired-held[:-2][names].sum())
                 demand[names] *= min(1., room/max(1.e-12, demand[names].sum()))
             demand *= min(1., min(desired-now, max(0., 1-held.sum()))/max(1.e-12, demand.sum()))
             if demand.sum() < .05:
@@ -318,6 +326,10 @@ class Controller(guarded.Guard):
 def account(prepared, table, inputs, tape, groups, state, start, end, capital, fee, severe, rates, *,
             enabled=True, cushion=False):
     controller = Controller(prepared, table, inputs, tape, capital, fee, severe, enabled, cushion)
+    return replay(controller, prepared, groups, state, start, end, capital, fee, severe, rates)
+
+
+def replay(controller, prepared, groups, state, start, end, capital, fee, severe, rates):
     path, orders = rotation.account(prepared, groups, state, start, end, capital, fee, severe, rates,
                                     model="net", joint=controller, buy_policy=controller.reserve, between=controller)
     b = prepared[0][0]

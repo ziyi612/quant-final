@@ -2,8 +2,8 @@
 在项目根目录运行 python code/persistence_forward.py。只读仓库内的离线数据。
 从原库重新打包增量时运行 python code/persistence_forward.py --pack bars.sqlite financial.sqlite。
 
-原模型、费用、成交规则见提交 6f03fb058da02d5ae5a602deb02db9d865581255。
-主比较为创业板单边 15 基点、年初 1 亿元现金建仓时 both 对 peer_breadth。
+原模型与成交规则见提交 6f03fb058da02d5ae5a602deb02db9d865581255。
+主比较为创业板每笔成交 5 基点、年初 1 亿元现金建仓时 both 对 peer_breadth。
 carry 为 2018 年起延续原有资金和持仓，cash 为 2026 年空仓重开。所有账户范围相同，
 覆盖 97 个交易日，仅报告区间收益。深市两组分别排除 19 和 6 只短历史股票作对照。
 创业板这段走势未用于确定规则，另外两组行情及此前所有时期均已研究。市场周期相同。
@@ -25,6 +25,8 @@ from tempfile import NamedTemporaryFile
 
 import numpy as np
 import pandas as pd
+
+from trading_cost import BPS, COSTS
 
 import followup as f
 import persistence as p
@@ -132,7 +134,7 @@ def study_market(data, market):
     for exclude in sorted({0, SHORT[market]}):
         inputs, budgets = portfolio_inputs(b, signals, prices, exclude)
         bench = market_returns(inputs)
-        for fee, origin in product(p.COSTS, ("cash", "carry")):
+        for fee, origin in product(COSTS, ("cash", "carry")):
             keys = dict(market=market, exclude=exclude, cost_bps=fee, origin=origin)
             paths = {}
             for arm in p.ARMS:
@@ -181,12 +183,13 @@ def reconcile(daily, orders, summary):
 
 
 def check(summary, daily, orders, pairs):
-    if (len(summary) != 140 or len(daily) != 140*97 or len(orders) != 140*6 or len(pairs) != 20
+    expected = {(m, n, fee, origin, arm) for m in p.MARKETS for n in {0, SHORT[m]}
+                for fee, origin, arm in product(COSTS, ("cash", "carry"), p.ARMS)}
+    if (len(summary) != len(expected) or len(daily) != len(expected)*97 or len(orders) != len(expected)*6
+            or len(pairs) != len(expected)//len(p.ARMS)
             or summary.duplicated(KEYS).any() or pairs.duplicated(KEYS[:-1]).any()
             or daily.duplicated(KEYS+["date"]).any() or orders.duplicated(KEYS+["date"]).any()):
         raise ValueError("Missing or duplicated follow-up paths")
-    expected = {(m, n, fee, origin, arm) for m in p.MARKETS for n in {0, SHORT[m]}
-                for fee, origin, arm in product(p.COSTS, ("cash", "carry"), p.ARMS)}
     stats = summary.set_index(KEYS).sort_index()
     if (set(stats.index) != expected or any(x.isna().any().any() or not np.isfinite(
             x.select_dtypes("number")).all().all() for x in (summary, daily, orders, pairs))):
@@ -225,15 +228,15 @@ def study(data, output):
     r.write_json(output/"forward_check.json", {
         "passed": True, "starting_rules": RULES, "start": "2026-01-05", "end": f.END,
         "accounts": len(frames[0]), "sessions": 97, "months": 6, "arms": p.ARMS,
-        "primary": "ChiNext as observed, cash, 15 bp each side, both vs peer_breadth.",
+        "primary": "ChiNext as observed, cash, 5 bp each side, both vs peer_breadth.",
         "scope": "Only the 2026 ChiNext strategy outcomes were new. Shared calendar risk, no annualization.",
         "short_history_exclusions": SHORT, "exits": EXITS,
         "inputs": [describe(data/name) for name in INPUTS],
         "sources": [describe(path) for path in sorted(Path(__file__).parent.glob("*.py"))]})
     summary = frames[0]
-    focus = summary[(summary.cost_bps == 15) & (summary.exclude == 0) & summary.arm.isin([p.CANDIDATE, "both"])]
+    focus = summary[(summary.cost_bps == BPS) & (summary.exclude == 0) & summary.arm.isin([p.CANDIDATE, "both"])]
     cols = ["market", "origin", "arm", "total_return", "after_product_fees", "max_drawdown", "csi300_price"]
-    print("97 sessions through 2026-06-02, 15 bp each side. Cumulative returns.")
+    print("97 sessions through 2026-06-02, 5 bp each side. Cumulative returns.")
     print(focus[cols].to_string(index=False, formatters={k: "{:.2%}".format for k in cols[3:]}))
     print(f"See {(output/'forward_comparison.csv').resolve()}")
 

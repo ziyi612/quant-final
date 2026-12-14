@@ -2,8 +2,8 @@
 
 仅使用 2018–2025 年的股票账户和此前 20 个交易日起的上交所逆回购历史利率。
 每半月预留头两个交易日用于建仓和补单。计划到期日之后同半月还须有一个交易日。
-按各期限前 20 日开盘报价的下四分位数，扣除按预计实占天数摊分的佣金，选净日利率
-为正的最高者，同分先取短期。真实占款用最终日历，春节临时延市见 repo_cash.py。
+逆回购按成交本金收万分之五。用各期限前 20 日开盘报价的下四分位数扣除按预计实占天数
+摊分的费用，选净日利率为正的最高者，同分先取短期。真实占款用最终日历，春节临时延市见 repo_cash.py。
 无报价不成交，当日不换期限。每次仅持一个期限，利息留在账上，股票仓位和费用保持原样。
 idle 不出借，night 仅隔夜，term 可选 1、2、3、4、7 日。开盘是首笔成交代理，无深度信息。
 low 全按最低利率，thin 只成交半量，late 延后一个交易日到账，后两者保持相同期限计划。
@@ -17,6 +17,8 @@ from itertools import product
 
 import numpy as np
 import pandas as pd
+
+from trading_cost import BPS, COSTS, RATE
 
 import inventory
 import neighbors
@@ -34,12 +36,12 @@ KEYS = ["market", "sample", "start_year", "cost_bps", "equity"]
 
 
 def scenarios():
-    for fee in (15, 50):
+    for fee in COSTS:
         yield "course", 2018, 2025, fee
         yield "until_2024", 2018, 2024, fee
         for year in range(2018, 2024):
             yield "launch", year, year+2, fee
-    yield "tight", 2018, 2025, 50
+    yield "tight", 2018, 2025, BPS
 
 
 def metrics(book, capital):
@@ -81,8 +83,10 @@ def run_market(market, panels, q, raw, days, quotes):
                 plan = [] if name == "idle" else plans["night" if name == "night" else "term"]
                 stress = name if name in ("low", "late", "thin") else "open"
                 book, t = repo_cash.sweep(mark, days, quotes, plan, capital, stress)
-                if name != "idle" and t.empty:
-                    raise ValueError("No cash transactions")
+                # 固定万五后，部分期限可能没有可覆盖费用的报价。零成交账户也要核对总费用。
+                expected = t.principal.to_numpy(float)*RATE
+                np.testing.assert_allclose(t.fee.to_numpy(float), expected, atol=1e-8, rtol=0.)
+                np.testing.assert_allclose(book.fee.sum(), expected.sum(), atol=1e-8, rtol=1e-12)
                 result = metrics(book, capital)
                 if name == "idle":
                     for col in ("annualized_return", "sharpe_rf0", "max_drawdown", "worst_5pct_loss"):
@@ -149,7 +153,7 @@ def report(tables, data, output):
                   & c.tail_change.le(eps))
     checks = {k+"_vs_"+v: bool(g.joint.all()) for (k, v), g in c.groupby(["strategy", "reference"])}
     tables["equity_pairs"] = equity_pairs(a)
-    save(tables, output)
+    save(tables, output, allow_empty=("transactions",))
     files = ("history", "early_mid", "midmonth", "extra_mid", "market", "transfer", "chinext",
              "sh_status", "sh_recent", "auctions", "pressure", "ownership", "repo_rates")
     ps.r.write_json(output/"validation.json", dict(

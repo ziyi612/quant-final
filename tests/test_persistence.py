@@ -91,15 +91,18 @@ class PersistenceTests(unittest.TestCase):
 
     def test_comparisons_keep_the_same_signal_and_cost_controls(self):
         for arm in p.ARMS:
-            spec, order = p.choice(arm, 15, {999: .75})
-            self.assertEqual(spec["cost_bps"], 15)
+            spec, order = p.choice(arm, 5, {999: .75})
+            self.assertEqual(spec["cost_bps"], 5)
             self.assertEqual(spec["initial_capital"], 100_000_000)
             self.assertEqual(spec["holdings"], 100)
             self.assertEqual(order, arm if arm in ("reserve", "guarded") else "original")
             self.assertEqual(spec["model"] == "confirmed", arm in ("trend_only", "both"))
             self.assertEqual(spec["risk_budget"] == "confirmed", arm in ("breadth_only", "both"))
         with self.assertRaises(ValueError):
-            p.choice("unregistered", 15, {})
+            p.choice("unregistered", 5, {})
+        for bad in (0, 15, 50):
+            with self.assertRaises(ValueError):
+                p.choice("both", bad, {})
 
     def test_synchronized_resampling_refuses_misaligned_months(self):
         calendar = pd.date_range("2018-01-01", periods=96, freq="MS")
@@ -138,15 +141,15 @@ class BoardTests(unittest.TestCase):
         signal = SimpleNamespace(date=dates[0], index=0, execute_index=1,
                                  adv=np.array([4e6]), z=np.zeros((1, 4)))
         cfg = dict(r.DEFAULT_CONFIG, backtest_start="2020-08-21", backtest_end="2020-08-24")
-        spec = dict(initial_capital=1e8, cost_bps=15)
+        spec = dict(initial_capital=1e8, cost_bps=5)
         target = (None, np.array([0]), np.array([1.]), None, None)
         with patch.object(r, "allocation", return_value=target):
-            for quote, expected in ((1.15, 1/(1.2*1.0015)), (1.2, 0.)):
+            for quote, expected in ((1.15, 1/(1.2*1.0005)), (1.2, 0.)):
                 prices = {dates[2]: (np.array([quote]), np.array([1]))}
                 daily, orders, (units, cash) = replay(b, [signal], {}, spec, cfg, prices, "next_open")
                 self.assertEqual(orders.first_buys.iat[0], 0.)
                 self.assertAlmostEqual(units[0], expected)
-                self.assertAlmostEqual(cash, 1-expected*quote*1.0015)
+                self.assertAlmostEqual(cash, 1-expected*quote*1.0005)
                 self.assertAlmostEqual(daily.reserved.iat[1], 1.)
 
     def test_continuous_identity_and_disjoint_coverage(self):

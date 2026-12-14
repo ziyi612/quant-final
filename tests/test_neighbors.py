@@ -96,7 +96,9 @@ class NetworkTests(TestCase):
         self.assertEqual(len(join), 702)
         np.testing.assert_allclose(join[["gross", "zero", "blocked"]], join[["ret", "ret_zero", "blocked_ref"]],
                                    rtol=0, atol=1e-12)
-        self.assertEqual(len(pp.checks(df)), 36)
+        summary = pp.checks(df)
+        self.assertEqual(len(summary), 18)
+        self.assertEqual(set(summary.cost_bps), {5})
 
     def test_future_marks_and_base_scores(self):
         from types import SimpleNamespace

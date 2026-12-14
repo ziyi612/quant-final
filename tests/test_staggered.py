@@ -61,13 +61,17 @@ class StaggeredTests(TestCase):
             for market in ps.p.MARKETS:
                 for scene in ("ticks", "delayed", "impact", "tight"):
                     checks.append(dict(reference=ref, market=market, scenario=scene, strategy="combined",
-                                       cost_bps=50 if scene == "tight" else 15))
+                                       cost_bps=5))
         for market in global_check.MARKETS:
             for loose in (False, True):
                 for fee in ps.h.COSTS:
                     markets.append(dict(strategy="combined", market=market, gaps=loose, cost_bps=fee, periods=60))
         frames = list(map(pd.DataFrame, [pairs, checks, runs, markets]))
         validate_design(*frames, "combined")
+        wrong_fee = frames[1].copy()
+        wrong_fee.loc[wrong_fee.scenario.eq("tight"), "cost_bps"] = 50
+        with self.assertRaises(ValueError):
+            validate_design(frames[0], wrong_fee, *frames[2:], "combined")
         for i in range(len(frames)):
             temp = [f.copy() for f in frames]
             temp[i].iloc[1] = temp[i].iloc[0]

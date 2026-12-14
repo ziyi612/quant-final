@@ -11,6 +11,8 @@ from itertools import permutations, product
 import numpy as np
 import pandas as pd
 
+from trading_cost import BPS
+
 import alternate_inputs
 import funds
 import paired_months
@@ -44,7 +46,7 @@ def replay(data, base, selected, prepared, checks):
         if key["sample"] not in ("course", "bridge", "review", "frozen"):
             continue
         group, state, start, end, capital, fee, severe, rates = args
-        if severe or fee != 15:
+        if severe or fee != BPS:
             raise ValueError("Unexpected attribution fee")
         ref, _ = us.account(base, state, capital, fee, start, end, severe, rates, group)
         wealth = ref.nav+ref.interest

@@ -2,7 +2,7 @@
 
 股价归档用于过往选股研究，本次首次联合回放美元委托和基金持仓。仅保留 2016 年底以前数据。
 按历史交易状态、近 20 日交易额、近一年收益、波动和同类股票表现选股，不含财务因子。
-all 是 a 和 b 的并集。不同费率、不同基金组合和压力测试共享行情，勿当作独立试验。
+all 是 a 和 b 的并集。每笔成交按万分之五扣费。不同基金组合和压力测试共享行情，勿当作独立试验。
 cash 为股票组合加闲置现金，stock_bid 只变更买入限价。static 在剩余额度内平分给两只基金，
 reserve 按趋势投票，priority 在 static 基础上增加限价、股票优先和基金退出额度约束。
 普通账户首次按下一交易日收盘、补单按再下一日开盘成交，压力账户增加资金、降低参与率，
@@ -28,6 +28,7 @@ import reserve
 import us_execution as us
 from breadth_study import save
 from market_data import describe
+from trading_cost import COSTS, RATE
 
 PAIRS = ("GLD_IEF", "IAU_SHY")
 KEYS = ["subset", "strict", "pair", "cost_bps"]
@@ -47,7 +48,7 @@ def run_group(job):
         for pair in PAIRS:
             f = foreign_funds.read(data, alt=pair == PAIRS[1])
             batch = reserve.prepare(panels, f)
-            for fee in reserve.COSTS:
+            for fee in COSTS:
                 key = dict(subset=subset, strict=strict, pair=pair, cost_bps=fee)
                 results, pieces = {}, {}
                 for name in RULES:
@@ -68,7 +69,7 @@ def run_group(job):
                     if name == TRIAL:
                         orders.append(t.assign(rule=name, **key))
                     if not strict:
-                        pieces[name] = fund_attribution.decompose(d, t, f, fee/10000)
+                        pieces[name] = fund_attribution.decompose(d, t, f, RATE)
                 for name, refs in CONTRASTS.items():
                     for row in reserve.ps.compare_one(results, key, name, refs):
                         ref = row["reference"]
@@ -86,7 +87,7 @@ def run_group(job):
 
 def decide(tables):
     a, c = tables["accounts"], tables["comparisons"]
-    keys = list(product(us.GROUPS, (False, True), PAIRS, reserve.COSTS))
+    keys = list(product(us.GROUPS, (False, True), PAIRS, COSTS))
     expected = {(*k, name) for k in keys for name in RULES}
     pairs = {(*k, name, ref) for k in keys for name, refs in CONTRASTS.items() for ref in refs}
     for df, more, required in ((a, ["rule"], expected), (c, ["strategy", "reference"], pairs)):
@@ -110,11 +111,12 @@ def time_checks(daily):
     wide = daily.pivot(index="date", columns=KEYS+["rule"], values="return_net")
     months = wide.index.to_period("M")
     days = wide.groupby(months).size().to_numpy()
-    if wide.shape != (2707, 120) or wide.isna().any().any() or len(days) != 129:
+    expected = set(product(us.GROUPS, (False, True), PAIRS, COSTS, RULES))
+    if len(wide) != 2707 or set(wide.columns) != expected or wide.isna().any().any() or len(days) != 129:
         raise ValueError("Incomplete paired returns")
     logs = np.log1p(wide).groupby(months).sum()
     keys, gaps, omitted = [], [], []
-    for tag in product(us.GROUPS, (False, True), PAIRS, reserve.COSTS):
+    for tag in product(us.GROUPS, (False, True), PAIRS, COSTS):
         after = logs[(*tag, TRIAL)].to_numpy()
         for ref in REFS:
             key = dict(zip(KEYS, tag, strict=True), reference=ref)

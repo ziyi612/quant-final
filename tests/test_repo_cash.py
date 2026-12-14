@@ -36,23 +36,23 @@ class RepoCalendarTests(TestCase):
         k, end, span, forecast = plan[pd.Timestamp("2020-01-22")]
         self.assertEqual((k, end, span), (0, pd.Timestamp("2020-01-23"), 11))
         # 预计 1 月 31 日开市，申报按 8 天估算。休市延长后实际按 11 天结算。
-        self.assertAlmostEqual(forecast, 3.65/36500-1e-5/8, places=14)
+        self.assertAlmostEqual(forecast, 3.65/36500-.0005/8, places=14)
         self.assertNotIn(pd.Timestamp("2020-01-23"), plan)
         self.assertNotIn(pd.Timestamp("2020-02-03"), plan)
         self.assertNotIn(pd.Timestamp("2020-02-04"), plan)
-        self.assertIn(pd.Timestamp("2020-02-05"), plan)
+        self.assertNotIn(pd.Timestamp("2020-02-05"), plan)  # 一日利息不足以覆盖万五
 
     def test_lagged_quote_history_and_reserved_sessions(self):
         days = pd.bdate_range("2022-03-01", "2022-05-31")
         opening = np.full((len(days), 5), np.nan)
         j = days.get_loc("2022-04-07")
-        opening[j-20:j, 0] = np.arange(1, 21)
+        opening[j-20:j, 0] = np.arange(2, 22)
         opening[j-20:j, 1] = 4.
         opening[j:] = 3.
         plan = cash.plans(days, opening)
         entry = next(row for row in plan if row[0] == j)
         self.assertEqual(entry[1:4], (0, j+1, 3))
-        self.assertAlmostEqual(entry[4], 5.75/36500-1e-5/3)
+        self.assertAlmostEqual(entry[4], 6.75/36500-.0005/3)
         opening[j:] = np.nan
         opening[j:, 1] = 100.
         other = cash.plans(days, opening)
@@ -81,9 +81,9 @@ class RepoLedgerTests(TestCase):
         d, t = run("open")
         np.testing.assert_array_equal(t.principal, [500_000.]*3)
         np.testing.assert_allclose(d.locked, [500_000.]*3+[0., 0.])
-        np.testing.assert_allclose(d.fee, [5., 5., 5., 0., 0.])
+        np.testing.assert_allclose(d.fee, [250., 250., 250., 0., 0.])
         np.testing.assert_allclose(d.interest, [0., 50., 50., 50., 0.])
-        self.assertAlmostEqual(d.nav.iat[-1], 1+135/550_000.)
+        self.assertAlmostEqual(d.nav.iat[-1], 1-600/550_000.)
         late, delayed = run("late")
         np.testing.assert_array_equal(delayed.date, self.days[[0, 2]])
         np.testing.assert_array_equal(delayed.available, self.days[[2, 4]])
@@ -95,12 +95,12 @@ class RepoLedgerTests(TestCase):
     def test_fee_buffer_low_fill_and_missing_quote(self):
         # 首单本金和佣金恰好占满余额，成交利率低于保本点，下一笔只能出借一手。
         self.quotes["low"][2, 0] = np.nan
-        d, t = cash.sweep(self.mark, self.days, self.quotes, self.plan, 200_002., "low")
+        d, t = cash.sweep(self.mark, self.days, self.quotes, self.plan, 200_100., "low")
         np.testing.assert_array_equal(t.principal, [200_000., 100_000.])
         self.assertAlmostEqual(d.free.iat[0], 0.)
         self.assertLess(d.nav.iat[-1], 1.)
         self.assertAlmostEqual(d.interest.sum(), 300_000.*.01/36500)
-        self.assertAlmostEqual(d.fee.sum(), 3.)
+        self.assertAlmostEqual(d.fee.sum(), 150.)
         self.assertTrue((d.free >= -.01).all())
         _, tiny = cash.sweep(self.mark, self.days, self.quotes, self.plan, 100_000.)
         self.assertTrue(tiny.empty)
@@ -112,7 +112,7 @@ class RepoLedgerTests(TestCase):
         self.mark.loc[self.days[1], "reserved"] = .9
         # 正常到期资金在交易日开盘可用，延迟到下一交易日就会与股票委托冲突。
         d, _ = cash.sweep(self.mark, self.days, self.quotes, self.plan[:1], 300_000.)
-        self.assertAlmostEqual(d.free.iat[1], 30_018.)
+        self.assertAlmostEqual(d.free.iat[1], 29_920.)
         with self.assertRaises(ArithmeticError):
             cash.sweep(self.mark, self.days, self.quotes, self.plan[:1], 300_000., "late")
         with self.assertRaises(ValueError):

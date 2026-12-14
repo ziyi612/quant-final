@@ -18,6 +18,8 @@ from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 import pandas as pd
 
+from trading_cost import BPS, COSTS
+
 import alternate_inputs
 import fund_attribution as fa
 import inventory as inv
@@ -158,7 +160,7 @@ def expected_sets():
             if name == "course":
                 yield "alternate", market, "recent", 2020, fee
     for m in ("sh", "sz"):
-        for fee in rv.COSTS:
+        for fee in COSTS:
             yield "tenth", m, "tenth", 2005, fee
 
 
@@ -172,7 +174,7 @@ def check_keys(df, keys, expected):
 
 
 def decide(tables):
-    """保留所有账户。不以某个市场或某个费率的改善抵消其余风险。"""
+    """保留所有账户。不以某个市场的改善抵消其余风险。"""
     keys = ["pool", *KEYS]
     expected = list(expected_sets())
     a, c = tables["accounts"], tables["comparisons"]
@@ -185,7 +187,7 @@ def decide(tables):
         raise ArithmeticError("Incomplete holdings")
     k, y = tables["korea_accounts"], tables["korea_comparisons"]
     kr = {("kr", sample, year, fee) for sample in ("regular", "strict")
-          for year in (2008, 2009) for fee in rv.COSTS}
+          for year in (2008, 2009) for fee in COSTS}
     check_keys(k, KEYS+["rule"], {(*tag, r) for tag in kr for r in (STOCK, "neighbors")})
     check_keys(y, KEYS+["strategy", "reference"], {(*tag, STOCK, "neighbors") for tag in kr})
     zero = k.pivot(index=KEYS, columns="rule", values="annual_zero")
@@ -205,7 +207,7 @@ def decide(tables):
                 continue
             tests[pair+"_"+pool+"_"+sample] = passed(df, sample in ("course", "tight", "recent", "until_2024"))
         s = launches[launches.phase.eq("all") & launches.strategy.eq(name) & launches.reference.eq(ref)]
-        if len(s) != 2 or set(s.cost_bps) != set(rv.COSTS) or not s.windows.eq(43).all():
+        if len(s) != len(COSTS) or set(s.cost_bps) != set(COSTS) or not s.windows.eq(43).all():
             raise ValueError("Unexpected launch years")
         tests[pair+"_windows"] = bool((s.joint_wins.ge(22) & s.matched_median.gt(0)).all())
     return dict(criteria=tests, accepted=all(tests.values()))
@@ -228,7 +230,7 @@ def report(runs, data, output):
     rv.ps.r.write_json(output/"validation.json", dict(
         checks=checks, candidate=TRIAL, reference_revision="705d0bf70aeb5eba92e830ee092f4b478d072fac", cutoff=str(rv.ps.CUTOFF.date()),
         inputs=[describe(data/(f+".npz")) for f in files], rows={k: len(v) for k, v in tables.items()},
-        development="2018-2025, 15 and 50 bps. Repeated research. Overlapping launch periods.",
+        development="2018-2025, 5 bps per fill. Repeated research. Overlapping launch periods.",
         limits="Quotes are hypothetical. No queue, tick size, board lot, or intraday depth. "
                "Stock and fund purchases share actual available cash. Exit capacity can disappear.",
         samples="Primary and alternate pairs share equity series and gold exposure. "
@@ -236,7 +238,7 @@ def report(runs, data, output):
     x = tables["accounts"]
     cols = ["pool", "market", "rule", "annualized_return", "sharpe_rf0", "max_drawdown",
             "worst_5pct_loss", "mean_turnover"]
-    select = x["sample"].eq("course") & x.cost_bps.eq(15) & x.rule.isin((TRIAL, STOCK, "neighbors", "static"))
+    select = x["sample"].eq("course") & x.cost_bps.eq(BPS) & x.rule.isin((TRIAL, STOCK, "neighbors", "static"))
     print(x.loc[select, cols].round(5).to_string(index=False))
     print("Research gates passed", checks["accepted"], output)
 

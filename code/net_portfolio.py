@@ -253,6 +253,9 @@ class Policy:
     def upper_bounds(self, signal, idx, target, stranded, lo, hi):
         return hi
 
+    def optimize(self, anchor, held, mu, uncertainty, lo, hi, returns, fixed):
+        return allocate(anchor, held, mu, uncertainty, self.fee, lo, hi, returns, fixed)
+
     def __call__(self, signal, history, units, cash, target, limits, upper):
         i = signal.index
         idx = np.flatnonzero(target > 0)
@@ -296,8 +299,8 @@ class Policy:
                 fixed = (q-1.)@stranded[frozen]
             d = self.table.at[signal.date, "dispersion"]
             mu = self.forecasts[i].scores["net"][ids]
-            w[positive], tick = allocate(anchor[positive], h[ids], mu, d, self.fee, lo[positive], hi[positive],
-                                         r, fixed)
+            w[positive], tick = self.optimize(anchor[positive], h[ids], mu, d, lo[positive], hi[positive],
+                                              r, fixed)
             count = int(np.sum(np.abs(w-anchor) > 1e-9))
         if ((w > hi+1e-10).any() or (w < -1e-12).any() or w.sum() > budget+1e-9
                 or abs(w.sum()-total) > 1e-9 or not np.isfinite(w).all()):

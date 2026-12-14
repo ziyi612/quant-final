@@ -2,6 +2,8 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from trading_cost import BPS
+
 import numpy as np
 import pandas as pd
 from scipy.stats import norm
@@ -285,7 +287,7 @@ def main():
                       "benchmark_total_return"]].round(4).to_string(index=False, na_rep="--"))
     if transfer:
         report = pd.read_csv(root / "transfer_comparison.csv")
-        rows = report[report.strategy.isin([CONTROL, CANDIDATE]) & report.cost_bps.eq(15)
+        rows = report[report.strategy.isin([CONTROL, CANDIDATE]) & report.cost_bps.eq(BPS)
                       & report.terminal.eq("zero")]
         print(f"Validated {transfer['scenarios']} Shenzhen scenarios with the same trading calendar.")
         print(rows[["sample", "strategy", "annualized_return", "sharpe_rf0", "max_drawdown"]]
@@ -293,7 +295,7 @@ def main():
         print("Results are historical. Transfer tests share market cycles. See transfer_uncertainty.csv.")
     if settlement:
         table = pd.read_csv(root/"settlement_comparison.csv")
-        selected = table[table.execution.eq("next_open") & table.cost_bps.eq(15)
+        selected = table[table.execution.eq("next_open") & table.cost_bps.eq(BPS)
                          & table.strategy.isin([CONTROL, CANDIDATE])]
         print(f"Validated {settlement['scenarios']} two-session scenarios. Second purchase at next open:")
         print(selected[["market", "sample", "strategy", "total_return", "annualized_return",
@@ -305,7 +307,7 @@ def main():
               "Impact coefficients are hypothetical. See impact_comparison.csv.")
     if followup:
         later = pd.read_csv(root/"followup_comparison.csv")
-        chosen = later[later.coverage.eq("as_observed") & later.cost_bps.eq(15)
+        chosen = later[later.coverage.eq("as_observed") & later.cost_bps.eq(BPS)
                        & later.execution.eq("next_open") & later["sample"].isin(["cash", "carry"])
                        & later.strategy.isin([CONTROL, CANDIDATE])]
         print(f"Shenzhen follow-up through {followup['last_date']}, {followup['sessions']} sessions.")

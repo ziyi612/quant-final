@@ -13,6 +13,18 @@ import new_listings as study
 
 
 class ListingTests(TestCase):
+    def test_all_rules_at_fixed_fee_and_both_capitals(self):
+        keys = ["auction", "rule", "capital", "cost_bps", "severe"]
+        rows = [(method, rule, capital, 5, stress) for method in ("standard", "rounded")
+                for rule in ("unified", "net", "joint", "guarded")
+                for capital, stress in ((100_000_000, False), (300_000_000, True))]
+        table = pd.DataFrame(rows, columns=keys)
+        study.validate_accounts(table)
+        for bad in (table.iloc[1:], table.assign(cost_bps=15), table.assign(severe=False),
+                    pd.concat([table.iloc[1:], table.iloc[1:2]])):
+            with self.assertRaises(ValueError):
+                study.validate_accounts(bad)
+
     def test_old_volume_and_old_eligible_names_both_excluded(self):
         days = pd.DatetimeIndex(["2019-12-31", "2020-01-02"])
         b = SimpleNamespace(

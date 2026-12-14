@@ -40,11 +40,13 @@ class AdditionalTrades(TestCase):
         left = pd.DataFrame({"ret": [.2]*3, "ret_zero": [.05]*3, "ordered": [.5]*3})
         right = pd.DataFrame({"ret": [-.1]*3, "ret_zero": [-.1]*3, "ordered": [.75, .65, .75],
                               "can_trade": [True, True, False]})
-        normal, severe, count = im.probe_returns(whole, left, right, "ordered_trigger", 50)
+        with self.assertRaises(ValueError):
+            im.probe_returns(whole, left, right, "ordered_trigger", 50)
+        normal, severe, count = im.probe_returns(whole, left, right, "ordered_trigger", 5)
         self.assertEqual(count, 1)
-        np.testing.assert_allclose(normal, [(1+.5*.19)*(1-.75*.11)-1, .045, .045])
-        np.testing.assert_allclose(severe, [(1+.5*.04)*(1-.75*.11)-1, .01, .01])
-        self.assertEqual(im.probe_returns(whole, left, right, "ordered_monthly", 50)[2], 0)
+        np.testing.assert_allclose(normal, [(1+.5*.199)*(1-.75*.101)-1, .0495, .0495])
+        np.testing.assert_allclose(severe, [(1+.5*.049)*(1-.75*.101)-1, .0145, .0145])
+        self.assertEqual(im.probe_returns(whole, left, right, "ordered_monthly", 5)[2], 0)
 
     def test_earlier_signals(self):
         days = pd.bdate_range("2015-01-01", "2025-12-31")

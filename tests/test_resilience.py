@@ -24,6 +24,39 @@ def records(rows):
     return x
 
 
+class TradingCostTests(TestCase):
+    def test_entry_exit_and_round_trip_costs(self):
+        daily = pd.DataFrame(dict(bought=[100000., 0., 100000., 0.], sold=[0., 100000., 100000., 0.],
+                                  trading_cost=[50., 50., 100., 0.], cost_bps=5))
+        study.check_costs(daily)
+        for costs in ([50., 50., 50., 0.], [50., 50., 200., 0.], [50., 50., 100., 1.]):
+            with self.assertRaises(ArithmeticError):
+                study.check_costs(daily.assign(trading_cost=costs))
+        with self.assertRaises(ValueError):
+            study.check_costs(daily.assign(cost_bps=15))
+        with self.assertRaises(ValueError):
+            study.check_costs(daily.assign(sold=np.nan))
+
+    def test_market_impact_and_stress_labels(self):
+        daily = pd.DataFrame(dict(bought=[0., 100000., 0.], sold=[100000., 100000., 0.],
+                                  trading_cost=[50., 107., 0.], severe=[False, True, True]))
+        study.check_costs(daily)
+        full = daily.assign(buy_impact=[0., 2., 0.], sell_impact=[0., 5., 0.])
+        study.check_costs(full)
+        with self.assertRaises(ValueError):
+            study.check_costs(daily, severe=False)
+        with self.assertRaises(ValueError):
+            study.check_costs(full.drop(columns="buy_impact"))
+        with self.assertRaises(ValueError):
+            study.check_costs(full.assign(buy_impact=[0., 2., 1.]))
+        with self.assertRaises(ArithmeticError):
+            study.check_costs(full.assign(trading_cost=[50., 108., 0.]))
+        with self.assertRaises(ArithmeticError):
+            study.check_costs(daily.assign(trading_cost=[50., 99., 0.]))
+        with self.assertRaises(ArithmeticError):
+            study.check_costs(daily.assign(trading_cost=[50., 107., 1.]))
+
+
 class FinancialTests(TestCase):
     def test_disclosure_is_not_same_day_and_expires(self):
         frame = records([("a", "2017-12-31", "2018-03-01", 80., -1.),

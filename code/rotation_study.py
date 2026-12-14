@@ -91,7 +91,7 @@ def accounts(name, entries, sample, group, base, selected, inputs, plans, series
             positions = trial[["stock", "gold", "bond", "entitlement", "receivable", "uninvested_income"]]
             balances.append(positions.reset_index().assign(**key))
             orders.append(tickets.assign(**key))
-            if label in ("course", "bridge", "review", "eighth", "late", "frozen") and fee == 15:
+            if label in ("course", "bridge", "review", "eighth", "late", "frozen") and not severe:
                 checks.append((key, args))
         print(name, label, start, end, flush=True)
     coverage = inputs.coverage if make_account is None else inputs

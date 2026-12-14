@@ -136,7 +136,8 @@ class FundBudget:
 
 
 def account(prepared, group, state, start, end, capital, fee, severe, rates=None, *,
-            defensive=True, model="rotation", joint=None, buy_policy=None, between=None):
+            defensive=True, model="rotation", joint=None, buy_policy=None, between=None, substitute=None, auction=None,
+            roster_capital=None):
     (b, main, mid, fs, px), series = prepared
     spec, _, by = breadth.settings("ordered", fee, state)
     quotas = []
@@ -146,10 +147,17 @@ def account(prepared, group, state, start, end, capital, fee, severe, rates=None
             choice = joint.select(scores[:-2], eligible[:-2], held[:-2], n, group)
         else:
             choice = u.quota(scores[:-2]+.125*held[:-2], eligible[:-2], held[:-2], n, buffer, group=group)
+        if substitute is not None:
+            current = schedule[len(quotas)]
+            choice = substitute(current, choice, scores[:-2], eligible[:-2], held[:-2], group, n)
         quotas.append(np.bincount(group[choice], minlength=len(u.MARKETS)))
         return choice
 
-    spec.update(model=model, capacity_blend=False, holdings=u.count(capital), initial_capital=capital,
+    # 错峰分账仅固定选股名额，交易限额、现金和成本仍按子账户自己的实际本金计算。
+    count = u.count(capital if roster_capital is None else roster_capital)
+    if roster_capital is not None and (roster_capital < capital or joint is None or joint.equity.n != count):
+        raise ValueError("Inconsistent parent stock count")
+    spec.update(model=model, capacity_blend=False, holdings=count, initial_capital=capital,
                 selector=select)
     if severe:
         spec["impact_coefficient"] = 1.
@@ -157,7 +165,14 @@ def account(prepared, group, state, start, end, capital, fee, severe, rates=None
     if not ix or pd.Timestamp(end) > b.dates[-1] or not np.isfinite(fee) or fee < 0:
         raise ValueError("Invalid account interval or fee")
     regular = [main[j] for j in ix]
-    schedule = intramonth.routine(regular, [mid[j] for j in ix], by) if mid else regular
+    if mid and ix[-1] == len(mid) and len(mid)+1 == len(main):
+        # 最后一个月尚未到月中观察日，只执行已经产生的月末信号。
+        end_date = pd.Timestamp(end)
+        if end_date.day >= 15 or b.dates[regular[-1].execute_index].to_period("M") != end_date.to_period("M"):
+            raise ValueError("Missing midmonth observation")
+        schedule = intramonth.routine(regular[:-1], [mid[j] for j in ix[:-1]], by)+regular[-1:]
+    else:
+        schedule = intramonth.routine(regular, [mid[j] for j in ix], by) if mid else regular
     if between is not None:
         between.start(schedule)
     spec["confirmed_exposure"] = {s.index: pressure.exposure(by[s.date]) for s in schedule}
@@ -167,8 +182,10 @@ def account(prepared, group, state, start, end, capital, fee, severe, rates=None
     track = reserve.Book() if joint is None else joint
     budget = FundBudget(series, defensive) if joint is None else joint
     bids = priority.Bids(priority=True, narrow=False, with_funds=True) if buy_policy is None else buy_policy
-    d, t, final = settlement.replay(b, schedule, fs, spec, cfg, px, "next_close" if severe else "next_open",
-                                     opening_positions=track, target_rule=budget, buy_policy=bids, between=between)
+    close = severe or (auction is not None and auction.close_only)
+    d, t, final = settlement.replay(b, schedule, fs, spec, cfg, px, "next_close" if close else "next_open",
+                                     opening_positions=track, target_rule=budget, buy_policy=bids, between=between,
+                                     auction=auction)
     interest = np.zeros(len(d))
     if rates is not None and between is not None:
         from resilience_study import overnight

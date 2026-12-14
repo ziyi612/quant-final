@@ -101,12 +101,14 @@ class PressureTests(TestCase):
 
     def test_external_settlement(self):
         a = np.array([[.2, .6, .2, .7, .1], [0., 1., 0., 1., 0.]])
-        rec = pc.settle(a, 50)
-        self.assertAlmostEqual(rec["trial"], .995/1.005-1)
-        self.assertAlmostEqual(rec["base"]-rec["base_zero"], .1/1.005)
+        with self.assertRaises(ValueError):
+            pc.settle(a, 50)
+        rec = pc.settle(a, 5)
+        self.assertAlmostEqual(rec["trial"], .9995/1.0005-1)
+        self.assertAlmostEqual(rec["base"]-rec["base_zero"], .1/1.0005)
         self.assertAlmostEqual(rec["delta_zero"], rec["trial_zero"]-rec["base_zero"])
         with self.assertRaises(ValueError):
-            pc.settle(a*2, 50)
+            pc.settle(a*2, 5)
 
     def test_future_quote_does_not_select_stocks(self):
         rng = np.random.default_rng(91)
@@ -123,7 +125,8 @@ class PressureTests(TestCase):
 
     def test_strict_probe_coverage(self):
         data = pc.check(ROOT/"data"/"monthly_probes.npz")
-        strict = data[~data.gaps & data.cost_bps.eq(15)]
+        self.assertEqual(set(data.cost_bps), {5})
+        strict = data[~data.gaps]
         self.assertEqual(strict.groupby("market").size().to_dict(),
                          {"early_sh": 1, "early_sz": 3, "bj": 32, "us": 190})
         self.assertTrue((data.entry > data.signal).all() and (data.exit > data.entry).all())

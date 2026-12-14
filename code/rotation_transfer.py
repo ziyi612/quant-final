@@ -23,6 +23,8 @@ from urllib.request import urlopen
 import numpy as np
 import pandas as pd
 
+from trading_cost import BPS
+
 import execution
 import paired_months
 import research
@@ -69,7 +71,19 @@ def read_year(folder, year, fetch=False, *, archive=ARCHIVE):
     if (len(x) != rows or x.Date.nunique() != sessions or not x.Date.dt.year.eq(year).all()
             or x.duplicated(["Date", "Code"]).any()):
         raise ValueError("Unexpected or repeated market observations")
+    if year <= 2000:
+        # 早期文件至 2000 年 5 月含丢失前导零的数字代码。先补齐再检验唯一性。
+        x = normalize_codes(x)
     return x.loc[x.Code.str.fullmatch(r"[0-9]{5}0", na=False)]
+
+
+def normalize_codes(frame):
+    digits = frame.Code.str.fullmatch(r"[0-9]{1,6}", na=False)
+    codes = frame.Code.where(~digits, frame.Code.str.zfill(6))
+    result = frame.assign(Code=codes)
+    if result.duplicated(["Date", "Code"]).any():
+        raise ValueError("Repeated code after restoring leading zeros")
+    return result
 
 
 @dataclass(frozen=True)
@@ -184,12 +198,17 @@ def labels(market, samples):
     return pd.DataFrame(result)
 
 
-def account(market, samples, rule, fee_bps, condition, *, band=.30, controller=None):
+def account(market, samples, rule, fee_bps, condition, *, band=.30, controller=None, substitute=None,
+            monitor=None):
     """独立韩元账户。按前收盘金额下单，下一收盘按实际价格成交，再下一收盘补买。
     库存以下一收盘重新计价，每笔买卖均受同一信号日成交额上限及价格限制。
     """
-    if band not in (.15, .30) or condition not in ("loss", "carry", "upside"):
-        raise ValueError("Unknown removal assumption")
+    bands = np.asarray(band, dtype=float)
+    if bands.ndim == 0:
+        bands = np.full(len(market.days), float(bands))
+    if (bands.shape != (len(market.days),) or not np.isin(bands, (.12, .15, .30)).all()
+            or condition not in ("loss", "carry", "upside")):
+        raise ValueError("Unknown trading band or removal assumption")
     prices = np.ones(len(market.codes))
     held = np.zeros_like(prices)
     cash = 1.
@@ -200,14 +219,22 @@ def account(market, samples, rule, fee_bps, condition, *, band=.30, controller=N
     rows = []
     for i in range(min(actions), len(market.days)):
         before = held.sum()+cash
+        band = bands[i]
+        extra = None
+        if monitor is not None:
+            monitor.observe(i-1, before)
+            if i not in actions and i-1 not in actions:
+                extra = monitor.sale(i-1, market.change[i-252:i], market.data[3, i-20:i], held, band)
         if i in actions:
             s = actions[i]
             score = s.scores[rule]+.125*(held[s.ids] > 0)
             selected = research.ranked_selection(score, np.ones(len(score), bool), held[s.ids] > 0, 100, 1.75)
+            if substitute is not None:
+                selected = substitute(s, selected, held[s.ids] > 0)
             target = np.zeros_like(held)
             target[s.ids[selected]] = .98*research.inverse_volatility_weights(s.volatility[selected], .02)
             limits = trade_limits(s.adv, CAPITAL, .05)
-            upper = np.full_like(held, 1.+band)
+            upper = np.full_like(held, 1.+max(band, bands[i+1]))
             if controller is not None:
                 target = controller.target(s.i, market.change[s.i-251:s.i+1], held, cash, target, limits, upper)
             order = execution.plan(held, cash, prices, target, limits, upper)
@@ -251,6 +278,16 @@ def account(market, samples, rule, fee_bps, condition, *, band=.30, controller=N
             participation = float(share.max()*.05)
             if controller is not None:
                 controller.measure(i, held, cash)
+        elif extra is not None:
+            request, ceiling = extra
+            actual = np.where(can_sell, request*relative, 0.)
+            if (actual < 0.).any() or (actual > held+1.e-10).any() or (actual > ceiling+1.e-10).any():
+                raise ArithmeticError("Exceeded emergency trading budget")
+            held -= actual
+            sold = float(actual.sum())
+            cash += sold*(1.-fee)
+            share = np.divide(actual, ceiling, out=np.zeros_like(actual), where=ceiling > 0.)
+            participation = float(share.max()*.05)
         cost = (bought+sold)*fee
         nav = cash+held.sum()
         if (not np.isfinite(nav) or nav <= 0 or cash < -1e-10 or (held < -1e-10).any()
@@ -267,7 +304,7 @@ def study(folder, output, fetch=False):
     for code, board in enumerate(VENUES, start=1):
         stocks = observations(market, code)
         monthly.append(labels(market, stocks).assign(board=board))
-        for fee, condition in ((15, "loss"), (50, "loss"), (15, "carry"), (15, "upside")):
+        for fee, condition in ((BPS, "loss"), (BPS, "carry"), (BPS, "upside")):
             paths = {}
             key = dict(board=board, cost_bps=fee, assumption=condition)
             for rule in ("constant", "no_pressure", "rotation"):

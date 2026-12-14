@@ -20,7 +20,7 @@ weights_comparison.csv 中 course 账户从 2018 年现金起步，年底不清�
 cash 账户从 2026 年重开。sample 为 recent 时只报前 97 个共同交易日的累计收益。
 weights_daily.csv、weights_orders.csv 为日账和两次成交。weights_effects.csv 比较 cross
 和三组对照，等波动率差与交易归因见 turnover.py。weights_intervals.csv 用共同月份分块
-抽样，按每种块长同时覆盖三组股票、两种成本和三个对照下的年化对数收益差。沿用历史权重，
+抽样，按每种块长同时覆盖三组股票与三个对照下的年化对数收益差。沿用历史权重，
 不重新训练，不覆盖此前研究尝试过的其他模型。
 """
 from __future__ import annotations
@@ -31,6 +31,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+from trading_cost import BPS, COSTS
 
 import persistence as p
 import persistence_forward as pf
@@ -79,7 +81,7 @@ def training(data, market):
     forecasts, budgets, _ = p.signals_for(b, ss)
     inputs = ((b, ss, forecasts, prices),)
     rows = []
-    for fee, arm in product(p.COSTS, FIXED):
+    for fee, arm in product(COSTS, FIXED):
         spec, order = p.choice(arm, fee, budgets)
         d, _ = replay_period(inputs, spec, order, p.START, "2025-12-31")
         for year in TRAIN:
@@ -98,7 +100,7 @@ def training(data, market):
 
 def decide(records, target, fee, year, rule):
     """先筛股票池、费用和已结束的年份，之后才访问收益列。"""
-    if target not in p.MARKETS or rule not in BLENDS or year not in TRADE or fee not in p.COSTS:
+    if target not in p.MARKETS or rule not in BLENDS or year not in TRADE or fee not in COSTS:
         raise ValueError("Invalid target or rule")
     if rule == "half":
         return np.full(2, .5)
@@ -119,7 +121,7 @@ def decide(records, target, fee, year, rule):
 
 def decisions(records):
     values = []
-    for market, fee, year, rule in product(p.MARKETS, p.COSTS, TRADE, BLENDS):
+    for market, fee, year, rule in product(p.MARKETS, COSTS, TRADE, BLENDS):
         a, b = decide(records, market, fee, year, rule)
         values.append(dict(market=market, cost_bps=fee, year=year, arm=rule, trend=a, breadth=b))
     return pd.DataFrame(values)
@@ -149,7 +151,7 @@ def replay_market(data, market, weights):
     forecasts, budgets, _ = p.signals_for(b, ss)
     index = market_returns(((b, ss, forecasts, prices),))
     summary, daily, orders, paired = [], [], [], []
-    for fee, origin in product(p.COSTS, ("course", "cash")):
+    for fee, origin in product(COSTS, ("course", "cash")):
         key = dict(market=market, cost_bps=fee, origin=origin)
         start = p.PERIODS["course"][0] if origin == "course" else pf.START
         samples = [("recent", pf.START, END)]
@@ -184,18 +186,18 @@ def replay_market(data, market, weights):
     return pd.DataFrame(summary), pd.concat(daily), pd.concat(orders), pd.DataFrame(paired)
 
 def intervals(daily):
-    """同一组月份用于全部股票池、两档费用和三个对照。按交易日数年化对数收益差。"""
+    """同一组月份用于全部股票池和三个对照。按交易日数年化对数收益差。"""
     keep = (daily.origin == "course") & daily.date.between(*p.PERIODS["course"])
     panel = daily[keep].pivot(index="date", columns=["market", "cost_bps", "arm"], values="return_net")
     days = panel.index
     months = days.to_period("M")
-    if (len(days) != 1942 or set(panel.columns) != set(product(p.MARKETS, p.COSTS, ARMS))
+    if (len(days) != 1942 or set(panel.columns) != set(product(p.MARKETS, COSTS, ARMS))
             or not np.isfinite(panel).all().all() or (panel <= -1).any().any()
             or not months.unique().equals(pd.period_range(*p.PERIODS["course"], freq="M"))):
         raise ValueError("Mixed or incomplete comparison samples")
     log = np.log1p(panel).groupby(months).sum()
     counts = panel.groupby(months).size().to_numpy()
-    keys = list(product(p.MARKETS, p.COSTS, BASES))
+    keys = list(product(p.MARKETS, COSTS, BASES))
     gaps = np.column_stack([log[m, fee, "cross"]-log[m, fee, base] for m, fee, base in keys])
     tables = []
     for block in (3, 6, 12):
@@ -225,7 +227,7 @@ def winners(records):
 
 def check(records, weights, result, daily, orders, pairs):
     """按日期核对可用年度、资金、调仓时点、手续费、归因和区间收益。"""
-    paths = set(product(p.MARKETS, p.COSTS, ("course", "cash"), ARMS))
+    paths = set(product(p.MARKETS, COSTS, ("course", "cash"), ARMS))
     by_day, by_order = dict(tuple(daily.groupby(KEYS))), dict(tuple(orders.groupby(KEYS)))
     stats = result.set_index(KEYS+["sample"])
     valid = {(*key, sample) for key in paths for sample in (("course", "recent") if key[2] == "course"
@@ -237,7 +239,7 @@ def check(records, weights, result, daily, orders, pairs):
         raise ValueError("Missing or repeated transfer account")
     for frame, years, names in ((records, TRAIN, FIXED), (weights, TRADE, BLENDS)):
         idx = frame.set_index(["market", "cost_bps", "year", "arm"]).index
-        if not idx.is_unique or set(idx) != set(product(p.MARKETS, p.COSTS, years, names)):
+        if not idx.is_unique or set(idx) != set(product(p.MARKETS, COSTS, years, names)):
             raise ValueError("Incomplete advisor or allocation table")
     if (records.groupby("year")[["start", "end", "sessions"]].nunique() != 1).any().any():
         raise ValueError("Advisor calendars differ")
@@ -307,10 +309,11 @@ def study(data, output):
         "daily_rows": len(daily), "rebalances": len(orders), "allocation_pairs": len(weights),
         "models": ARMS, "comparison": "cross vs each of peer_breadth, half and own. Same costs and calendar.",
         "scope": "All periods previously seen. Shared market shocks. No independent forward performance claim.",
-        "intervals": "Calendar block bootstrap. Joint 95% bands within 18 contrasts per block size, no refit.",
+        "intervals": f"Calendar block bootstrap. Joint 95% bands across "
+                     f"{len(p.MARKETS)*len(COSTS)*len(BASES)} contrasts per block size, no refit.",
         "inputs": [describe(data/name) for name in pf.INPUTS],
         "sources": [describe(path) for path in sorted(Path(__file__).parent.glob("*.py"))]})
-    focus = result[(result.cost_bps == 15) & result["sample"].eq("course")]
+    focus = result[(result.cost_bps == BPS) & result["sample"].eq("course")]
     cols = ["market", "arm", "annualized_return", "annualized_volatility", "max_drawdown", "mean_turnover"]
     print(focus[cols].round(4).to_string(index=False))
     print(f"See {(output/'weights_comparison.csv').resolve()}")

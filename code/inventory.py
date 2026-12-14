@@ -12,6 +12,8 @@ from itertools import product
 import numpy as np
 import pandas as pd
 
+from trading_cost import BPS, COSTS
+
 import breadth
 import intramonth as im
 import neighbors as ng
@@ -24,7 +26,6 @@ TRIAL = "inventory"
 REFERENCES = ("monthly", "neighbors_monthly", "neighbors")
 ARMS = (*REFERENCES, TRIAL)
 EXTRA = ("size_only", "orders_only")
-COSTS = ps.h.COSTS
 MARKETS = ps.p.MARKETS
 
 
@@ -249,7 +250,7 @@ def decide(tables):
                 win = risk & x.net_change.ge(0) & x.sharpe_change.ge(0)
             tests[ref+"_"+name] = bool(win[x["sample"].eq(name)].all())
         cohorts = launches[launches.phase.eq("all") & launches.reference.eq(ref)]
-        if len(cohorts) != 2 or set(cohorts.cost_bps) != set(COSTS) or not cohorts.windows.eq(43).all():
+        if len(cohorts) != len(COSTS) or set(cohorts.cost_bps) != set(COSTS) or not cohorts.windows.eq(43).all():
             raise ValueError("Missing walk-forward windows")
         tests[ref+"_cohorts"] = bool((cohorts.joint_wins.ge(22) & cohorts.matched_median.gt(0)).all())
         if ref == "neighbors":
@@ -287,12 +288,12 @@ def study(data, output):
     ps.r.write_json(output/"validation.json", dict(
         checks=decision, candidate=TRIAL, reference_revision="716b198f09a17bcbd6723d17c599cf01b27d4592",
         cutoff=str(ps.CUTOFF.date()), inputs=[describe(data/(f+".npz")) for f in files],
-        development="2018-2025, 15 bp. Prior historical results already inspected. No 2026 orders.",
+        development="2018-2025, 5 bp. Prior historical results already inspected. No 2026 orders.",
         shifting="Tenth trading day replaces month-end. No second signal. Same stocks and overlapping dates.",
         korea="Price-only proxy, possible survivor bias and breaks in adjusted prices. No A-share filters. "
               "Both sides subject to the shared 1.10 price ceiling. Zero valuation only at terminal missing trades.",
         rows={k: len(t) for k, t in tables.items()}))
     x = tables["accounts"]
     cols = ["market", "rule", "annualized_return", "sharpe_rf0", "max_drawdown", "worst_5pct_loss", "mean_turnover"]
-    print(x.loc[x["sample"].eq("course") & x.cost_bps.eq(15), cols].round(5).to_string(index=False))
+    print(x.loc[x["sample"].eq("course") & x.cost_bps.eq(BPS), cols].round(5).to_string(index=False))
     print("Research gates", decision, output)

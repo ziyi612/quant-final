@@ -29,6 +29,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from trading_cost import BPS, COSTS
+
 import auction_guard
 import breadth
 import extra_global
@@ -62,7 +64,7 @@ def stress_cases(data, market, panel, stats):
     for scenario in ("ticks", "delayed", "impact", "tight"):
         results = {}
         tight = scenario == "tight"
-        fee = 50 if tight else 15
+        fee = BPS
         mode = "next_close" if tight or scenario == "delayed" else "next_open"
         impact = float(tight or scenario == "impact")
         cfg = dict(r.DEFAULT_CONFIG, backtest_start=start, backtest_end=end)
@@ -97,12 +99,12 @@ def pool(task):
         periods = [("bj", beijing.FIRST, beijing.LAST)]
     else:
         periods = list(ps.periods(market, kind))
-    for (sample, first, last), fee in product(periods, ps.h.COSTS):
+    for (sample, first, last), fee in product(periods, COSTS):
         key = dict(market=market, sample=sample, start_year=int(first[:4]), cost_bps=fee)
         results = {}
         for rule in RULES+(EXTRA if sample == "course" else ()):
             spec, policy, by = breadth.settings(rule, fee, q)
-            trace = [] if sample == "course" and fee == 15 and rule in RULES else None
+            trace = [] if sample == "course" and fee == BPS and rule in RULES else None
             if kind == "before_end":
                 d, t = ps.midmonth.replay(*panels[0], spec, policy, by, schedule=before_end.months)
             elif kind in ("first", "early_first"):
@@ -153,13 +155,13 @@ def pool(task):
 
 
 def external(data, trial, extra=False):
-    """仅检查仓位。独立月份每次假设为整个目标仓位预留双边成本，受阻情形仍作相同扣减。"""
+    """仅检查仓位。每月按目标仓位预留买卖各万分之五的费用，受阻情形仍作相同扣减。"""
     x = extra_global.read(data) if extra else global_check.read(data)
     x["target"] = [breadth.budgets(row.base, row.week, row.month, row.quarter, row.v21, row.v63)[trial]
                      for row in x.itertuples()]
     result = []
     for (market, gaps), group in x.groupby(["market", "gaps"]):
-        for fee in ps.h.COSTS:
+        for fee in COSTS:
             info = dict(strategy=trial, market=market, gaps=gaps, cost_bps=fee, start=group.entry.min(), end=group.exit.max(),
                         periods=len(group), altered=int(((group.target-group.base).abs() > 1e-10).sum()),
                         mean_blocked=group.blocked.mean())
@@ -185,7 +187,7 @@ def validate_design(compare, stress, cohorts, probes, trial):
     plans = {(m, k) for m in ps.p.MARKETS for k in ("course", "earlier", "mid", "first", "before_end")}
     plans |= {(m, k) for m in ps.h.MARKETS for k in ("past", "history", "fifth")}
     plans |= {("chinext", "archive"), ("chinext", "early_first")}
-    base = {(ref, fee) for ref in REFERENCES for fee in ps.h.COSTS}
+    base = {(ref, fee) for ref in REFERENCES for fee in COSTS}
     check(compare[~compare["sample"].eq("launch")], ("reference", "cost_bps", "market", "sample"),
           {(*pair, *p) for pair in base for p in plans})
     check(compare[compare["sample"].eq("launch")], ("reference", "cost_bps", "market", "start_year"),
@@ -193,11 +195,11 @@ def validate_design(compare, stress, cohorts, probes, trial):
            for year in range(2017 if m == "chinext" else 2006, 2024)})
     check(cohorts[cohorts.phase.eq("all")], ("reference", "cost_bps"), base)
     check(stress[stress.strategy.eq(trial)], ("reference", "market", "scenario", "cost_bps"),
-          {(ref, m, k, 50 if k == "tight" else 15) for ref in REFERENCES for m in ps.p.MARKETS
+          {(ref, m, k, BPS) for ref in REFERENCES for m in ps.p.MARKETS
            for k in ("ticks", "delayed", "impact", "tight")})
     markets = global_check.MARKETS + (extra_global.MARKETS if trial == "ordered" else ())
     p = probes[probes.strategy.eq(trial)]
-    check(p, ("market", "gaps", "cost_bps"), set(product(markets, (False, True), ps.h.COSTS)))
+    check(p, ("market", "gaps", "cost_bps"), set(product(markets, (False, True), COSTS)))
     if not p.periods.ge(60).all():
         raise ValueError("Inadequate market coverage")
 
@@ -209,7 +211,7 @@ def assess(compare, cohorts, probes, stress, trial):
     compare = compare[compare.strategy.eq(trial)]
     cohorts = cohorts[cohorts.strategy.eq(trial)]
     validate_design(compare, stress, cohorts, probes, trial)
-    z = probes[probes.strategy.eq(trial) & ~probes.gaps & probes.cost_bps.eq(15)]
+    z = probes[probes.strategy.eq(trial) & ~probes.gaps & probes.cost_bps.eq(BPS)]
     strict = z[z.market.isin(global_check.MARKETS)]
     if len(strict) != 3 or set(strict.market) != set(global_check.MARKETS):
         raise ValueError("Missing strict tests")
@@ -225,9 +227,9 @@ def assess(compare, cohorts, probes, stress, trial):
         z = compare[(compare.reference == ref) & (compare.strategy == trial)]
         launch = cohorts[(cohorts.reference == ref) & (cohorts.phase == "all")]
         heavy = stress[stress.reference.eq(ref) & stress.strategy.eq(trial)]
-        if len(launch) != 2 or len(heavy) != 12:
+        if len(launch) != len(COSTS) or len(heavy) != 12:
             raise ValueError("Missing stress or launch data")
-        for fee in ps.h.COSTS:
+        for fee in COSTS:
             y = z[z.cost_bps.eq(fee)]
             course = y[y["sample"].eq("course")]
             off = y[y["sample"].isin(["mid", "fifth", "first", "early_first"])]
@@ -268,7 +270,7 @@ def diagnostics(months, strategies):
             raise ValueError("Unpaired month")
         days = sizes.first().reindex(pivot.index).to_numpy()
         meta, diff = [], []
-        for m, fee, ref, strategy in product(sorted(part.market.unique()), ps.h.COSTS, REFERENCES, strategies):
+        for m, fee, ref, strategy in product(sorted(part.market.unique()), COSTS, REFERENCES, strategies):
             key = dict(sample=sample, market=m, cost_bps=fee, reference=ref, strategy=strategy)
             before, after = (np.log1p(pivot[m, fee, name].to_numpy()) for name in (ref, strategy))
             change = after-before
@@ -287,10 +289,11 @@ def diagnostics(months, strategies):
     return pd.concat(intervals, ignore_index=True), pd.DataFrame(omissions)
 
 
-def save(tables, output):
+def save(tables, output, *, allow_empty=()):
     for key, frame in tables.items():
         numeric = frame.select_dtypes("number")
-        if frame.empty or frame.isna().any().any() or not np.isfinite(numeric).all().all():
+        if ((frame.empty and (key not in allow_empty or not len(frame.columns)))
+                or frame.isna().any().any() or not np.isfinite(numeric).all().all()):
             raise ValueError("Incomplete output "+key)
     output.mkdir(parents=True, exist_ok=True)
     for key, frame in tables.items():
@@ -334,7 +337,7 @@ def study(data, output):
     keys = ["market", "sample", "start_year", "cost_bps"]
     if (a.duplicated(keys+["rule"]).any() or a.end.max() > ps.CUTOFF or tables["signals"].signal_date.max() > ps.CUTOFF
             or not a.groupby(keys).rule.apply(lambda arms: set(RULES).issubset(arms)).all()
-            or len(a) != 2*(4*(43+6+2+3+9+3)+3*len(EXTRA))
+            or len(a) != len(COSTS)*(4*(43+6+2+3+9+3)+3*len(EXTRA))
             or (a.max_participation > .05+1e-10).any()):
         raise ValueError("Missing or invalid account")
     save(tables, output)
@@ -348,7 +351,7 @@ def study(data, output):
                 scope="Historical research. Correlated periods. Offshore results test only position sizing.")
     r.write_json(output/"validation.json", meta)
     cols = ["market", "rule", "annualized_return", "sharpe_rf0", "max_drawdown", "worst_5pct_loss", "mean_turnover"]
-    print(a.loc[a["sample"].eq("course") & a.cost_bps.eq(15) & a.rule.isin(RULES), cols].round(5).to_string(index=False))
+    print(a.loc[a["sample"].eq("course") & a.cost_bps.eq(BPS) & a.rule.isin(RULES), cols].round(5).to_string(index=False))
     print("Research gates", tests)
     print("After transaction costs, before product fees.", output)
 

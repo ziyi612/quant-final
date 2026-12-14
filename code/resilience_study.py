@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+from trading_cost import BPS, check_costs
+
 import numpy as np
 import pandas as pd
 
@@ -131,10 +133,9 @@ def scenarios(sample, *, trial="resilience"):
 
 
 def cases(label):
-    yield 100_000_000, 15, False
-    yield 100_000_000, 50, False
+    yield 100_000_000, BPS, False
     if label in ("course", "bridge", "review", "development", "archive", "frozen"):
-        yield 300_000_000, 50, True
+        yield 300_000_000, BPS, True
 
 
 def cash_plans(data):
@@ -191,7 +192,7 @@ def controlled(data, sample, entries, reports, plans):
             scheduled.append(orders.assign(**key))
             if not actions.empty:
                 extra.append(actions.assign(**key))
-            if label in ("course", "review", "bridge", "eighth") and fee == 15:
+            if label in ("course", "review", "bridge", "eighth") and not severe:
                 # 不据此改选。每个拆解都走自己的资金与仓位路径。
                 omit = rs.rescore(base, inputs.features, profit=False)
                 for name, scheme, options in [
@@ -220,6 +221,7 @@ def validation(tables, *, trial="resilience"):
         calendars = tuple(k for k in calendars if k != "crisis")
     rows = tables["comparisons"]
     accounts = tables["accounts"]
+    check_costs(tables["daily"])
     checks = rows[rows.reference == "unified"].copy()
     expected = [(label, start, end, cap, fee, stress)
                 for sample in calendars for label, start, end in scenarios(sample, trial=trial)
@@ -259,7 +261,7 @@ def validation(tables, *, trial="resilience"):
     rolling = checks[checks["sample"].eq("rolling")].assign(gain=gains)
     by_fee = rolling.groupby("cost_bps").gain.sum()
     qualify = bool(main.joint.all() and outside.joint.all() and (by_fee >= 4).all())
-    primary = main[main["sample"].isin(["course", "review", "frozen"]) & main.cost_bps.eq(15)]
+    primary = main[main["sample"].isin(["course", "review", "frozen"]) & ~main.severe]
     strong = bool((primary.annualized_return_change >= .03).all() and (primary.sharpe_rf0_change >= .2).all()
                   and (primary.block6_low > 0).all())
     return dict(research_only=True, strategy=trial, cutoff="2025-12-31", development="2011-2019", prior_prices_seen=True,

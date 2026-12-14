@@ -9,9 +9,9 @@
 
 accounts 与 comparisons 给出每次从空仓开始的结果；restricted 为证券代码分组的
 受限账户；controls 为不配黄金、更换两只基金、完全不配基金和买单推迟的独立交易。
-gold_stress 在 38 条金价路径上分别计入两档费用，原股票行情和交易约束保持不变。
+gold_stress 在 38 条金价路径上固定按每笔成交万分之五收费，原股票行情和交易约束保持不变。
 对原账户的改善以年化升高、夏普升高、最大回撤幅度及最差 5% 日均损失均不升高衡量。
-配对区间按连续 6 个月重抽样，未校正历次探索。分组、费用和重叠日期不代表独立样本。
+配对区间按连续 6 个月重抽样，未校正历次探索。分组、资金规模和重叠日期不代表独立样本。
 scheduled.risk_excess 是调整目标的历史风险超限量，post_trade_excess 按补单成交后的
 实际组合和同一段价格历史计算，正值表示越过至少一道历史风险上限。
 真实风险仍受停牌、成交不足、价格变化和费用影响。日线不能确定排队或整手交易。
@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+
+from trading_cost import BPS, COSTS
 
 import alternate_inputs
 import crossfit
@@ -44,7 +46,7 @@ def scenarios(data, selected, table, group, state, rates, series, bases, years=g
     for year in years:
         shocked = gold.substitute(series, history, year)
         pool = funds.append(selected, shocked)
-        for fee in (15, 50):
+        for fee in COSTS:
             original, stock = bases[fee]
             args = group, state, start, end, capital, fee, False, rates
             path, orders = account(pool, table, *args)
@@ -135,7 +137,7 @@ def evaluate(data, sample, entries, history, plans, series, *, years=gold.STARTS
 
 
 def stress_checks(frame):
-    labels = [(year, fee) for year in gold.STARTS for fee in (15, 50)]
+    labels = [(year, fee) for year in gold.STARTS for fee in COSTS]
     if (sorted(zip(frame["first"], frame.cost_bps)) != labels or not frame["last"].eq(frame["first"]+5).all()
             or not np.isfinite(frame.select_dtypes("number")).all().all()):
         raise ValueError("Incomplete gold substitution schedule")
@@ -171,11 +173,11 @@ def audit(tables, *, trial="joint"):
         result.update(postponed_orders=int(orders.postponed.gt(1e-10).sum()),
                       reduced_second_orders=int(orders.cancelled.gt(1e-10).sum()))
     g = tables["restricted"]
-    if sorted(zip(g.group, g.cost_bps)) != [(n, k) for n in range(crossfit.N_GROUPS) for k in (15, 50)]:
+    if sorted(zip(g.group, g.cost_bps)) != [(n, k) for n in range(crossfit.N_GROUPS) for k in COSTS]:
         raise ValueError("Missing security partitions")
     controls = tables["controls"]
     needed = [(r, k, s) for r in ("stock", "alternate", "no_gold") for _, k, s in base.cases("frozen")]
-    if sorted(zip(controls.rule, controls.cost_bps, controls.severe)) != sorted(needed+[("delayed", 50, True)]):
+    if sorted(zip(controls.rule, controls.cost_bps, controls.severe)) != sorted(needed+[("delayed", BPS, True)]):
         raise ValueError("Missing settlement sensitivity")
     stress = stress_checks(tables["gold_stress"])
     robust = all(v["passed"] for v in stress.values())

@@ -12,12 +12,12 @@ B 取已有的双广度仓位，t = 2B−1。f 取全体合格股和最小市值
 日线、复权份额、涨跌停与次日竞价近似实盘，无法还原订单排队、实际冲击或保证成交。
 
 overview.csv 的差异为 confirmed 相对原策略。回撤为负数，尾部损失为最差 5% 日均损失。
-accounts.csv 列出各账户，单边交易费已扣，管理和托管费另列。短测到 2026 年 6 月 2 日，
+accounts.csv 列出各账户，买卖各扣万分之五，管理和托管费另列。短测到 2026 年 6 月 2 日，
 现金新开与延续持仓分别计算，不年化。signals.csv 是各期可用的信号与仓位，orders.csv 是月账。
 launches.csv 同时列出所有三年建仓起点、较近起点及按起始年份模三分组的非重叠窗口。
 stress.csv 分别改变股票池、资金、冲击、补单时点、参与率和信号期限。场景之间共享行情。
 execution.csv 对照按已知旧仓和目标限制首笔买入与补买。现金约束在看过实仓偏差后追加，
-仅在单边 15 个基点下另行检验，未替换主比较。目标仓位与受阻交易后的实仓可能大幅不同。
+另作检验，未替换主比较。目标仓位与受阻交易后的实仓可能大幅不同。
 omissions.csv 对课程期已结算的月收益删除指定月份或年份，不重置仓位，仅用于归因。
 intervals.csv 按三个市场的相同月份做分块重抽样。区间不涵盖筛选本方案时尝试的其他策略。
 """
@@ -30,6 +30,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from trading_cost import BPS, COSTS
+
 import early_chinext as ec
 import generalization as g
 import persistence as p
@@ -40,7 +42,6 @@ from capacity import check_bounds, run_window
 from capacity_stress import check_costs
 from cohorts import replay_period
 from followup import END
-from history import COSTS
 from market_data import describe
 
 RULES = ("dual", "raw", "confirmed")
@@ -187,7 +188,7 @@ def stress(panels, stats, market):
         kappa = {"impact_half": .5, "impact_one": 1., "tight": 1.}.get(scenario, 0.)
         capital = cfg["initial_capital_rmb"]*(3 if scenario in ("large_fund", "tight") else 1)
         participation = cfg["capacity_participation"]*(.5 if scenario in ("small_capacity", "tight") else 1.)
-        fee = 50 if scenario == "tight" else cfg["one_way_cost_bps"]
+        fee = BPS
         local = dict(cfg, initial_capital_rmb=capital, capacity_participation=participation)
         for rule in ("dual", "confirmed"):
             spec, policy = settings(rule, fee)
@@ -286,7 +287,7 @@ def execution_check(panels, stats, market, early):
         if name == "course":
             sections = [("course", *p.PERIODS["course"]), ("carry", pf.START, END)]
         for rule in ("dual", "confirmed"):
-            spec, policy = settings(rule, 15)
+            spec, policy = settings(rule, BPS)
             spec["cash_headroom"] = True
             weights = stats.set_index("signal_date", verify_integrity=True)[rule].to_dict()
             d, t = replay_period(panels, spec, policy, start, end, exposure_by_date=weights)
@@ -300,13 +301,13 @@ def execution_check(panels, stats, market, early):
 
 def compare_execution(capped, accounts, orders):
     keys = ["market", "sample", "exposure"]
-    select = (accounts.cost_bps == 15) & (accounts["sample"] != "launch") & (accounts.exposure != "raw")
+    select = (accounts.cost_bps == BPS) & (accounts["sample"] != "launch") & (accounts.exposure != "raw")
     base = accounts[select].set_index(keys, verify_integrity=True).sort_index()
     new = capped.set_index(keys, verify_integrity=True).sort_index()
     cols = ["start", "end", "observations", "rebalances", "measure"]
     if not base.index.equals(new.index) or not base[cols].equals(new[cols]):
         raise ValueError("Unpaired cash limits")
-    selected = orders[(orders.cost_bps == 15) & (orders["sample"] != "launch") & (orders.exposure != "raw")].copy()
+    selected = orders[(orders.cost_bps == BPS) & (orders["sample"] != "launch") & (orders.exposure != "raw")].copy()
     selected["gap"] = selected.realized-selected.desired
     excess = selected.groupby(keys).gap
     base["mean_absolute_gap"] = excess.agg(lambda x: x.abs().mean())
@@ -362,7 +363,7 @@ def validate(overview, accounts, orders, diagnostics, stress_table):
         raise ValueError("Incomplete stress study")
     fields = ["annualized_return", "sharpe_rf0", "max_drawdown", "mean_turnover", "worst_5pct_loss"]
     for market, rule in product(p.MARKETS, ("dual", "confirmed")):
-        base = full.loc[(market, 15, "course", 2018, "tilt", rule)]
+        base = full.loc[(market, BPS, "course", 2018, "tilt", rule)]
         halves = [scenarios.loc[(market, part, rule)].mean_eligible for part in ("half_0", "half_1")]
         np.testing.assert_allclose(sum(halves), scenarios.loc[(market, "reference", rule)].mean_eligible)
         for case in (("reference", "short_10", "short_42") if rule == "dual" else ("reference",)):
@@ -371,7 +372,7 @@ def validate(overview, accounts, orders, diagnostics, stress_table):
 
 
 def intervals(orders):
-    """每次用相同日期块抽取三市场、两费率、两条差值。"""
+    """每次用相同日期块抽取三个市场在固定费率下的两条差值。"""
     course = orders.loc[orders["sample"] == "course"]
     table = course.pivot(index="date", columns=["market", "cost_bps", "exposure"], values="net_return")
     if len(table) != 96 or not course.groupby("date").days.nunique().eq(1).all():
@@ -421,7 +422,7 @@ def study(data, output):
         "capital_rmb": r.DEFAULT_CONFIG["initial_capital_rmb"], "fees_bps_per_side": COSTS,
         "inputs": [describe(data/name) for name in (*pf.INPUTS, "history.npz", "chinext_early.npz")],
         "sources": [describe(path) for path in [code.parent/"run.py", *sorted(code.glob("*.py"))]]})
-    active = overview[(overview.cost_bps == 15) & (overview["sample"] != "launch")]
+    active = overview[(overview.cost_bps == BPS) & (overview["sample"] != "launch")]
     fields = ["market", "sample", "measure", "baseline", "candidate", "drawdown_change", "tail_change"]
     print(active[fields].round(4).to_string(index=False))
     print(f"After trading costs, before product fees. See {(output/'overview.csv').resolve()}")

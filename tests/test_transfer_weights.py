@@ -19,7 +19,7 @@ def example():
         # 沪市支持原趋势，其余两组支持新趋势。所有市场对新广度持反对意见。
         side = -1 if m == "sh" else 1
         gain = .01*side*(k in ("both", "trend_only"))-.02*(k in ("both", "breadth_only"))
-        rows.append(dict(market=m, year=y, arm=k, cost_bps=15, end=pd.Timestamp(y, 12, 30), log_return=gain))
+        rows.append(dict(market=m, year=y, arm=k, cost_bps=5, end=pd.Timestamp(y, 12, 30), log_return=gain))
     return pd.DataFrame(rows)
 
 
@@ -48,11 +48,11 @@ class TransferWeightsTests(unittest.TestCase):
         poison = data.copy()
         poison.loc[held, "log_return"] = np.nan
         for frame in (data, poison, data[~held], data.sample(frac=1., random_state=7)):
-            weights = w.decide(frame, "sh", 15, 2018, "cross")
+            weights = w.decide(frame, "sh", 5, 2018, "cross")
             np.testing.assert_allclose(weights, [2/3, 1/3])
-        np.testing.assert_allclose(w.decide(data, "sh", 15, 2018, "own"), [1/3, 1/3])
-        np.testing.assert_allclose(w.decide(data, "sz", 15, 2018, "cross"), [.5, 1/3])
-        np.testing.assert_allclose(w.decide(data.iloc[:0], "sz", 15, 2018, "half"), [.5, .5])
+        np.testing.assert_allclose(w.decide(data, "sh", 5, 2018, "own"), [1/3, 1/3])
+        np.testing.assert_allclose(w.decide(data, "sz", 5, 2018, "cross"), [.5, 1/3])
+        np.testing.assert_allclose(w.decide(data.iloc[:0], "sz", 5, 2018, "half"), [.5, .5])
 
     def test_incomplete_calendar_late_label_and_wrong_fee_fail(self):
         data = example()
@@ -60,7 +60,7 @@ class TransferWeightsTests(unittest.TestCase):
         late.loc[late.year == 2017, "end"] = pd.Timestamp("2018-01-02")
         for block in (late, data.iloc[1:], pd.concat([data, data.iloc[:1]])):
             with self.assertRaises(ValueError):
-                w.decide(block, "sh", 15, 2018, "own")
+                w.decide(block, "sh", 5, 2018, "own")
         with self.assertRaises(ValueError):
             w.decide(data, "sh", 50, 2018, "cross")
 
@@ -84,7 +84,7 @@ class TransferWeightsTests(unittest.TestCase):
     def test_winner_ranking_uses_priors_only(self):
         rows = []
         for year, arm in product(w.TRAIN, w.FIXED):
-            rows.append(dict(year=year, market="sh", cost_bps=15, arm=arm,
+            rows.append(dict(year=year, market="sh", cost_bps=5, arm=arm,
                              log_return=(1. if year == 2017 else -2.)*w.FIXED.index(arm)))
         x = w.winners(pd.DataFrame(rows))
         self.assertEqual(x.year.tolist(), list(range(2018, 2026)))

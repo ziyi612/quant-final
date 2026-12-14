@@ -14,6 +14,8 @@ from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
+from trading_cost import COSTS
+
 import numpy as np
 import pandas as pd
 
@@ -139,7 +141,6 @@ def study(output: Path, data: Path, *, core_only=False):
     metrics, paths, logs, ledger = [], [], [], ([], [])
     comparisons = ("as_observed",) if core_only else ("as_observed", "exclude_short_histories")
     schedules = ("next_open",) if core_only else ("next_open", "next_close")
-    costs = (cfg["one_way_cost_bps"],) if core_only else (15, 50)
     for coverage in comparisons:
         signals = []
         for s in full:
@@ -174,12 +175,11 @@ def study(output: Path, data: Path, *, core_only=False):
 
         for name in STYLES:
             for mode in schedules:
-                for cost in costs:
-                    spec = dict(fixed[name], cost_bps=cost)
-                    run("earlier", earlier, "2017-12-31", spec, mode)
-                    state = run("course", course, "2025-12-31", spec, mode)
-                    run("cash", recent, END, spec, mode)
-                    run("carry", recent, END, spec, mode, state)
+                spec = fixed[name]
+                run("earlier", earlier, "2017-12-31", spec, mode)
+                state = run("course", course, "2025-12-31", spec, mode)
+                run("cash", recent, END, spec, mode)
+                run("carry", recent, END, spec, mode, state)
     frame = pd.DataFrame(metrics)
     if core_only:
         full = frame["sample"].isin(["earlier", "course"])
@@ -227,7 +227,7 @@ def audit(root, expected, params):
     all_rows = table.set_index(keys)
     expected_rows = {(coverage, sample, name, mode, fee) for coverage in ("as_observed", "exclude_short_histories")
                      for sample in ("earlier", "course", "cash", "carry") for name in STYLES
-                     for mode in ("next_open", "next_close") for fee in (15, 50)}
+                     for mode in ("next_open", "next_close") for fee in COSTS}
     later = {k for k in expected_rows if k[1] in ("cash", "carry")}
     daily = dict(iter(paths.groupby(keys)))
     logs = dict(iter(orders.groupby(keys)))

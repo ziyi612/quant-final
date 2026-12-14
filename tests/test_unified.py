@@ -151,7 +151,7 @@ class UnifiedTests(TestCase):
         import unified_study as study
         days = pd.to_datetime(["2021-12-31", "2022-01-04", "2022-01-05"])
         daily = pd.DataFrame(dict(date=[*days, *days], sample=["course"]*3+["development", "review", "review"],
-                                  nav=[2., 2.2, 2.08, 2., 1.2, 1.13], rule="unified", cost_bps=15, severe=False))
+                                  nav=[2., 2.2, 2.08, 2., 1.2, 1.13], rule="unified", cost_bps=5, severe=False))
         reset = pd.DataFrame(dict(nav=[1.1, 1.04]), index=days[1:])
         with patch.object(u, "consensus"), patch.object(study, "account", return_value=(reset, None)) as run:
             table = study.scale_check([], None, None, daily).set_index("scenario")

@@ -85,7 +85,7 @@ class BoundTests(unittest.TestCase):
         days = pd.date_range("2026-01-05", periods=4, freq="B")
         ret = np.array([.03, -.01, .01, -.02])
         data = pd.concat([pd.DataFrame({"market": "sh", "sample": "cash", "date": days,
-                                        "policy": policy, "cost_bps": 15, "return_net": ret/(i+1)})
+                                        "policy": policy, "cost_bps": 5, "return_net": ret/(i+1)})
                           for i, policy in enumerate(POLICIES)])
         result = risk_matched(data, 252)
         self.assertTrue((result.measure == "total").all())

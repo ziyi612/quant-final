@@ -8,7 +8,7 @@
 外部股票池缺少完整估值，只检验新增因子。所有检验排除 2026 年。不会自动替换原策略。
 
 第一轮 pressure 的固定规则对应 pressure.py 中的 overlay 与 exposure。模型沿用 100 只目标、
-2% 权重上限、1.5 倍留仓、单边 15 和 50 基点及初始一亿元。selection 只改打分，
+2% 权重上限、1.5 倍留仓、每笔成交 5 基点及初始一亿元。selection 只改打分，
 cash_only 只改仓位。第二轮 retention 用交易容量控制附加分及留仓，在第一轮后才开发。
 第二轮使用既有月末样本开发，预先固定规则再提取结果，以早期每月第 5 个交易日作为新检验。
 对第二轮，后期月中已知，不再视为首次检验。第三轮 vote 每月仅用三个影子账户已结算的收益更新选股和仓位。
@@ -31,6 +31,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+from trading_cost import BPS, COSTS
 
 import early_chinext as ec
 import firstday
@@ -169,7 +171,7 @@ def periods(market, kind):
 def study_pool(data, market, kind):
     panels, q = setup(data, market, kind)
     accounts, comparisons, monthly, weights = [], [], [], []
-    for (sample, first, last), fee in product(periods(market, kind), h.COSTS):
+    for (sample, first, last), fee in product(periods(market, kind), COSTS):
         key = dict(market=market, sample=sample, start_year=int(first[:4]), cost_bps=fee)
         rules = ARMS+EXTRA if sample in ("course", "mid") else ARMS
         results = {}
@@ -234,7 +236,7 @@ def stress(data, market, panel, q):
             cfg.update(initial_capital_rmb=300_000_000, capacity_participation=.025)
         impact = float(tight or scenario == "impact")
         mode = "next_close" if tight or scenario == "delayed" else "next_open"
-        fee = 50 if tight else 15
+        fee = BPS
         account = {}
         for rule in ARMS:
             spec, policy, by = settings(rule, fee, stats)
@@ -255,7 +257,7 @@ def stress(data, market, panel, q):
 
 
 def uncertainty(months):
-    """只重抽样同期月份，避免把三个市场或不同费用当作独立样本。"""
+    """只重抽样同期月份，避免把三个市场当作独立样本。"""
     intervals, removed = [], []
     for calendar in ("course", "mid", "fifth"):
         z = months[months["sample"] == calendar]
@@ -269,7 +271,7 @@ def uncertainty(months):
         omit = {str(y): grid.index.year == y for y in grid.index.year.unique()}
         if calendar != "fifth":
             omit["two_shocks"] = grid.index.to_period("M").isin(pd.PeriodIndex(["2022-04", "2024-01"], freq="M"))
-        for m, fee, trial in product(sorted(z.market.unique()), h.COSTS, CANDIDATES):
+        for m, fee, trial in product(sorted(z.market.unique()), COSTS, CANDIDATES):
             key = dict(market=m, cost_bps=fee, sample=calendar, strategy=trial)
             before = np.log1p(grid[m, fee, "confirmed"].to_numpy())
             after = np.log1p(grid[m, fee, trial].to_numpy())
@@ -313,9 +315,9 @@ def launches(comparisons):
 
 def gates(results, cohorts, probes):
     """固定验收条件。严格口径样本过短时不得将追加的宽松检验换入。"""
-    z = results[(results.reference == "confirmed") & (results.cost_bps == 15)]
+    z = results[(results.reference == "confirmed") & (results.cost_bps == BPS)]
     launch = cohorts[(cohorts.reference == "confirmed") & (cohorts.phase == "all")]
-    external = probes.loc[~probes.gaps & probes.cost_bps.eq(15)].groupby("market")
+    external = probes.loc[~probes.gaps & probes.cost_bps.eq(BPS)].groupby("market")
     means = external[["delta", "delta_zero"]].mean()
     if set(means.index) != {"us", "early_sh", "early_sz", "bj"}:
         raise ValueError("Missing independent market")
@@ -326,9 +328,9 @@ def gates(results, cohorts, probes):
         r0 = z[z.strategy.eq(name)]
         course, mid, extra = [r0[r0["sample"] == s] for s in ("course", "mid", "fifth")]
         group = launch[launch.strategy.eq(name)]
-        if (len(course), len(mid), len(extra), len(group)) != (3, 3, 2, 2):
+        if (len(course), len(mid), len(extra), len(group)) != (3, 3, 2, len(COSTS)):
             raise ValueError("Missing required comparisons")
-        starts = group[group.cost_bps.eq(15)].iloc[0]
+        starts = group[group.cost_bps.eq(BPS)].iloc[0]
         criteria = dict(course=bool(((course.net_change > 0) & (course.drawdown_change >= 0)
                                      & (course.tail_change <= 0)).all()),
                         launches=bool(starts.net_wins >= 22 and starts.drawdown_median >= 0
@@ -342,8 +344,8 @@ def gates(results, cohorts, probes):
         if name == "vote":
             fresh = results[(results.strategy == name) & (results.reference == "confirmed")
                             & results["sample"].isin(["first", "early_first"])]
-            primary = fresh[fresh.cost_bps.eq(15)]
-            if len(primary) != 4 or len(fresh) != 8:
+            primary = fresh[fresh.cost_bps.eq(BPS)]
+            if len(primary) != 4 or len(fresh) != 4*len(COSTS):
                 raise ValueError("Missing first-session results")
             criteria["first_session"] = bool((primary.net_change > 0).sum() >= 3
                                                and primary.drawdown_change.mean() >= 0
@@ -361,7 +363,7 @@ def run_one(params):
 
 
 def study(data, output):
-    """离线生成两档成本和四种日历下的对照与诊断。"""
+    """离线生成固定费率和四种日历下的对照与诊断。"""
     from concurrent.futures import ProcessPoolExecutor
     from price_probes import check
 
@@ -399,7 +401,7 @@ def study(data, output):
                 scope="Research only. Overlapping dates. Independent markets test the added factor only.")
     r.write_json(output/"validation.json", meta)
     compare = tables["comparisons"]
-    mask = compare["sample"].isin(["course", "mid", "fifth", "first", "early_first"]) & compare.cost_bps.eq(15)
+    mask = compare["sample"].isin(["course", "mid", "fifth", "first", "early_first"]) & compare.cost_bps.eq(BPS)
     view = compare.loc[mask & compare.reference.eq("confirmed"),
                        ["market", "sample", "strategy", "net_before", "net_after",
                         "drawdown_change", "tail_change", "turnover_change"]]

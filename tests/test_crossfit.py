@@ -153,6 +153,7 @@ class CrossfitTests(TestCase):
         cases = [(title, fee, severe) for sample in study.ORDER[1:]
                  for title, _, _ in base.scenarios(sample, trial="crossfit")
                  for _, fee, severe in base.cases(title)]
-        self.assertEqual(len(cases), 40)
-        self.assertEqual(sum(title == "frozen" for title, _, _ in cases), 3)
+        self.assertEqual(len(cases), 23)
+        self.assertEqual({fee for _, fee, _ in cases}, {5})
+        self.assertEqual(sum(title == "frozen" for title, _, _ in cases), 2)
         self.assertNotIn("crisis", {title for title, _, _ in cases})

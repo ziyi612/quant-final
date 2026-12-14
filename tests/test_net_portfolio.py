@@ -135,5 +135,5 @@ class AllocationTests(TestCase):
         cases = [label for k in net_study.ORDER[1:]
                  for label, _, _ in resilience_study.scenarios(k, trial="net")
                  for _ in resilience_study.cases(label)]
-        self.assertEqual(len(cases), 40)
+        self.assertEqual(len(cases), 23)
         self.assertNotIn("crisis", cases)

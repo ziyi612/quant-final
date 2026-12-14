@@ -218,10 +218,10 @@ def study(root: Path, path: Path, market: Path):
         cfg = dict(base, backtest_start=start, backtest_end=end)
         signals = [s for s in all_signals if pd.Timestamp(start) <= b.dates[s.execute_index] <= pd.Timestamp(end)]
         for name, model in portfolio_models(cfg).items():
-            for cost, terminal in ((15, "zero"), (50, "zero"), (15, "last_mark_cash")):
-                spec = dict(model, cost_bps=cost, terminal=terminal)
+            for terminal in ("zero", "last_mark_cash"):
+                spec = dict(model, terminal=terminal)
                 daily, trades, _ = simulate(b, signals, forecasts, spec, cfg, openings, "staged")
-                keys = {"sample": sample, "strategy": name, "cost_bps": cost, "terminal": terminal}
+                keys = {"sample": sample, "strategy": name, "cost_bps": spec["cost_bps"], "terminal": terminal}
                 rows.append({**keys, **summarize(daily, trades, b, cfg, True, False),
                              "sessions_with_lost_quotes": int((daily.ended_value > 0).sum()),
                              "writeoff_nav": float((daily.ended_value-daily.recovery).sum())})

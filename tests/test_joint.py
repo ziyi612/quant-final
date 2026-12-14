@@ -120,16 +120,18 @@ class JointTests(TestCase):
             np.testing.assert_array_equal(c.restrict_auction(None, side, ok), ok)
 
     def test_all_historical_starts_required(self):
-        rows = pd.DataFrame([dict(first=y, last=y+5, cost_bps=k, annualized_return_change=.01,
+        rows = pd.DataFrame([dict(first=y, last=y+5, cost_bps=5, annualized_return_change=.01,
                                   sharpe_rf0_change=.1, max_drawdown_change=.02, worst_5pct_loss_change=0., joint=True)
-                             for y in gold.STARTS for k in (15, 50)])
-        self.assertTrue(study.stress_checks(rows)["15"]["passed"])
+                             for y in gold.STARTS])
+        self.assertTrue(study.stress_checks(rows)["5"]["passed"])
+        with self.assertRaises(ValueError):
+            study.stress_checks(rows.assign(cost_bps=15))
         with self.assertRaises(ValueError):
             study.stress_checks(rows.iloc[1:])
         with self.assertRaises(ValueError):
             study.stress_checks(rows.assign(max_drawdown_change=-.1))
-        rows.loc[rows.cost_bps == 50, ["annualized_return_change", "joint"]] = [-.01, False]
-        self.assertFalse(study.stress_checks(rows)["50"]["passed"])
+        rows.loc[:, ["annualized_return_change", "joint"]] = [-.01, False]
+        self.assertFalse(study.stress_checks(rows)["5"]["passed"])
 
     def test_same_cash_only_evaluation_windows(self):
         for key in net_study.ORDER[1:]:

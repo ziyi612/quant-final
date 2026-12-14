@@ -97,7 +97,7 @@ class ReplayPriorityTests(TestCase):
         s = research.Signal(0, dates[0], 1, np.array([True, False, False, False]), np.ones((4, 4)),
                             np.array([10., 20., 4., 4.]), np.ones((4, 4)), np.array([.04, .02, .03, .02]))
         spec = dict(model=None, weights=np.ones(4), holdings=1, buffer=1., allocation="equal",
-                    risk_budget="confirmed", confirmed_exposure={0: .7}, cost_bps=15,
+                    risk_budget="confirmed", confirmed_exposure={0: .7}, cost_bps=5,
                     initial_capital=1000., impact_coefficient=kappa)
         cfg = dict(research.DEFAULT_CONFIG, backtest_start=str(dates[1].date()),
                    backtest_end=str(dates[2].date()), capacity_participation=.05)
@@ -114,7 +114,7 @@ class ReplayPriorityTests(TestCase):
         d, t, (qty, cash) = self.run_case(bids, kappa=1.)
         a = bids.audit(t).iloc[0]
         # 首单不使用旧仓卖出所得。补单按第一轮实际成交后的剩余金额和上界计算。
-        first = .3/(1.02*(1.0015+.04*np.sqrt(.05)))
+        first = .3/(1.02*(1.0005+.04*np.sqrt(.05)))
         second = (.5-first)/1.02
         self.assertAlmostEqual(a.first_buys, first)
         self.assertAlmostEqual(a.first_sales, .7)
@@ -125,7 +125,9 @@ class ReplayPriorityTests(TestCase):
         np.testing.assert_allclose(qty, [first+second, 0., .1, .1])
         self.assertLessEqual(a.max_participation, .05)
         self.assertTrue((d.reserved <= d.cash_before+1e-12).all())
-        self.assertTrue((d.bought*1.0015+d.buy_impact <= d.reserved+1e-12).all())
+        self.assertTrue((d.bought*1.0005+d.buy_impact <= d.reserved+1e-12).all())
+        np.testing.assert_allclose(d.trading_cost, (d.bought+d.sold)*.0005+d.buy_impact+d.sell_impact,
+                                   rtol=0., atol=1e-12)
         self.assertAlmostEqual(cash, .3+.7-d.bought.sum()-d.trading_cost.sum())
 
     def test_rejected_buy_repriced_after_close(self):

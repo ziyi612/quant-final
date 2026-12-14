@@ -10,7 +10,7 @@
 
 python run.py --reserve 执行比较。neighbors 是上轮近邻选股留现金，inventory 为旧仓限额版，
 monthly 是原月度对照。static 仅看上市时长和可用仓位，gold 和 bond 分别只留一个品种。
-三年窗口相互重叠。费用是单边基点，年化收益已扣交易费，产品费另列。三地使用相同的两只
+三年窗口相互重叠。每笔成交按万分之五收费，年化收益已扣交易费，产品费另列。三地使用相同的两只
 基金，无法当成互相独立的三份基金收益。历史行情与开发期有交集，不代表实际收益。
 """
 from __future__ import annotations
@@ -19,6 +19,8 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 import pandas as pd
+
+from trading_cost import BPS, COSTS
 
 import breadth
 import funds
@@ -32,7 +34,6 @@ from settlement import replay
 TRIAL = "reserve"
 CONTROLS = ("neighbors", "inventory", "monthly")
 BREAKDOWN = ("gold", "bond", "static")
-COSTS = ps.h.COSTS
 
 
 def reserve(held, target, movable, strength):
@@ -317,7 +318,7 @@ def decide(tables):
             test = gains if sample in ("course", "tight", "until_2024") else keep
             tests[ref+"_"+sample] = bool(test[x["sample"].eq(sample)].all())
         rows = launches[launches.reference.eq(ref) & launches.phase.eq("all")]
-        if len(rows) != 2 or set(rows.cost_bps) != set(COSTS) or not rows.windows.eq(43).all():
+        if len(rows) != len(COSTS) or set(rows.cost_bps) != set(COSTS) or not rows.windows.eq(43).all():
             raise ValueError("Missing three-year windows")
         tests[ref+"_windows"] = bool((rows.joint_wins.ge(22) & rows.matched_median.gt(0)).all())
         z = tables["tenth_comparisons"]
@@ -353,7 +354,7 @@ def report(results, data, output):
                    "Volume and price constraints approximate execution. No annual return is a live result."))
     frame = tables["accounts"]
     cols = ["market", "rule", "annualized_return", "sharpe_rf0", "max_drawdown", "worst_5pct_loss", "mean_turnover"]
-    print(frame.loc[frame["sample"].eq("course") & frame.cost_bps.eq(15), cols].round(5).to_string(index=False))
+    print(frame.loc[frame["sample"].eq("course") & frame.cost_bps.eq(BPS), cols].round(5).to_string(index=False))
     print("Research gates", checks, output)
 
 

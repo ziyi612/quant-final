@@ -57,10 +57,11 @@ class ReserveTests(TestCase):
         x = np.zeros((252, 2))
         x[-100, 0] = .02
         x[-1, 1] = .01
-        np.testing.assert_allclose(funds.tail_multiplier(stock, x, .0015), [2/3, 1.])
-        np.testing.assert_allclose(funds.tail_multiplier(stock, x, .005), [2/3, 0.])
+        np.testing.assert_allclose(funds.tail_multiplier(stock, x, .0005), [2/3, 1.])
+        x[-1, 1] = .001  # 覆盖不了买卖各万分之五的往返费用。
+        np.testing.assert_allclose(funds.tail_multiplier(stock, x, .0005), [2/3, 0.])
         with self.assertRaises(ValueError):
-            funds.tail_multiplier(stock[1:], x[1:], .0015)
+            funds.tail_multiplier(stock[1:], x[1:], .0005)
 
     def test_joint_tail_limit(self):
         stock = np.zeros(252)
@@ -68,7 +69,7 @@ class ReserveTests(TestCase):
         x = np.full((252, 2), .003)
         x[:13] = [-.01, -.02]
         # 三个期限均上涨，但股市最差 13 天内同跌幅度分别为一半和全部。
-        np.testing.assert_allclose(funds.tail_multiplier(stock, x, .0015), [.5, 0.])
+        np.testing.assert_allclose(funds.tail_multiplier(stock, x, .0005), [.5, 0.])
 
     def test_receivables_and_non_reinvestment(self):
         day = pd.bdate_range("2020-01-02", periods=5)

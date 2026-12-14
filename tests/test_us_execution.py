@@ -12,6 +12,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/"code"))
+import dollar_study as study
 import us_execution as us
 
 DATA = ROOT/"data"
@@ -155,6 +156,23 @@ class DollarInputs(TestCase):
 
 
 class DollarCalendar(TestCase):
+    def test_paired_returns_require_exactly_one_fee_for_all_groups(self):
+        calendar = pd.bdate_range("2006-04-03", "2016-12-30")
+        days = calendar[np.linspace(0, len(calendar)-1, 2707, dtype=int)]
+        daily = pd.MultiIndex.from_product(
+            [days, us.GROUPS, (False, True), study.PAIRS, (5,), study.RULES],
+            names=["date", *study.KEYS, "rule"]).to_frame(index=False)
+        daily["return_net"] = 0.
+        bands, omitted = study.time_checks(daily)
+        comparisons = len(us.GROUPS)*2*len(study.PAIRS)*len(study.REFS)
+        self.assertEqual(len(bands), 3*comparisons)
+        self.assertEqual(len(omitted), 12*comparisons)
+        for table in (bands, omitted):
+            self.assertEqual(set(table.cost_bps), {5})
+        for invalid in (daily.iloc[1:], daily.assign(cost_bps=15)):
+            with self.assertRaises(ValueError):
+                study.time_checks(invalid)
+
     def test_cached_dates_and_complementary_universes(self):
         days, codes, marks, traded, op, mean, median = us.load(DATA, "all")
         self.assertEqual(marks.shape, (2984, 1623))

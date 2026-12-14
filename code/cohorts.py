@@ -2,7 +2,7 @@
 
 cohort_accounts.csv 从 2006 至 2023 年逐年以相同现金建仓，各持有完整 36 个月。
 每个起点只使用当时以前的历史预热，资金和持仓不继承。对照为同一组内打分与广度信号，
-仅比较原委托和容量约束下的缓冲补位。换库时保留各股市值和现金。费用为单边 15 或 50 bp。
+仅比较原委托和容量约束下的缓冲补位。换库时保留各股市值和现金。费用为买卖每笔各 5 个基点。
 cohort_pairs.csv 逐起点报告两种委托的差异。cohort_summary.csv 列示完整样本及 2009 年起
 的子集，后者所有投资期均避开 2008 年。相邻起点共享两年，计数不可当成独立试验的胜率。
 cohort_omit_year.csv 另从 2005 年 2 月连续账户的日收益中每次剔除一个自然年。
@@ -18,10 +18,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from trading_cost import COSTS
+
 import research as r
 from capacity import CANDIDATE, check_bounds, run_window, summarize
 from continuity import handoff, scores
-from history import COSTS, FIRST, LAST, MARKETS, check_funding, load as load_history
+from history import FIRST, LAST, MARKETS, check_funding, load as load_history
 from market_data import describe, load_bundle
 from settlement import second_prices
 from transfer import START, load_panel

@@ -48,7 +48,7 @@ class ForwardTests(unittest.TestCase):
         self.assertEqual(s.date, pd.Timestamp("2025-12-31"))
         self.assertEqual(b.dates[s.execute_index], pd.Timestamp("2026-01-05"))
         inputs, budgets = forward.portfolio_inputs(b, recent, self.prices, 0)
-        d, t = forward.account(inputs, budgets, "both", 15, "cash")
+        d, t = forward.account(inputs, budgets, "both", 5, "cash")
         self.assertEqual(t.completion.iat[-1], pd.Timestamp("2026-06-02"))
         self.assertEqual(d.cash_before.iat[0], 1.)
         self.assertEqual(len(d), 97)
@@ -80,10 +80,10 @@ class ForwardTests(unittest.TestCase):
         from capacity import summarize
         recent = self.signals[-6:]
         inputs, budgets = forward.portfolio_inputs(self.panel, recent, self.prices, 0)
-        d, t = forward.account(inputs, budgets, "both", 15, "cash")
+        d, t = forward.account(inputs, budgets, "both", 5, "cash")
         stats = summarize(d, t, p.r.DEFAULT_CONFIG, "recent")
         net = (1+stats["total_return"])*(1-.009/252)**len(d)-1
-        summary = SimpleNamespace(**stats, after_product_fees=net, origin="cash", cost_bps=15)
+        summary = SimpleNamespace(**stats, after_product_fees=net, origin="cash", cost_bps=5)
         forward.reconcile(d, t, summary)
         broken = d.copy()
         broken.loc[4, "cash"] += .01

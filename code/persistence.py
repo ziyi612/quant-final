@@ -1,8 +1,8 @@
 """创业板迁移检验与逐段剔除趋势。项目根目录运行 python code/persistence.py。
 
 原策略见项目版本 0b8d1a6。创业板此前未用于本项目选模，与沪深主板共享市场周期。
-主比较为 2018 至 2025 年创业板、1 亿元空仓起步、单边 15 基点的 both 对 peer_breadth。
-另列 2016 年 2 月至 2017 年末的独立账户及 50 基点情景。估值和股本可能有事后修订。
+主比较为 2018 至 2025 年创业板、1 亿元空仓起步、每笔成交 5 基点的 both 对 peer_breadth。
+另列 2016 年 2 月至 2017 年末的独立账户。估值和股本可能有事后修订。
 不使用 2026 年数据。全部比较沿用原两日成交和参与率约束，按复权单位交易，不模拟排队。
 
 每段取 21 个交易日的对数收益。跳过最近一段，用此前 11 段各自减去同期合格股票中位数，
@@ -16,7 +16,7 @@ persistence_diagnostics.csv 比较等波动率、每次剔除一年和滚动三�
 重叠窗口共享行情，不能把计数当作独立胜率。persistence_coverage.csv 另排除首次报价集中在
 2024 年首个交易日的深市主板 19 只和创业板 6 只股票。完整重建合格名单、标准分及组合。
 persistence_intervals.csv 针对课程期的年化对数收益差，三个市场共同抽取连续月份，
-按每种费率和块长同时覆盖三市场乘三种改动。区间不覆盖历次研究过程中的模型选择。
+每种块长同时覆盖三个市场和三种改动。区间不覆盖历次研究过程中的模型选择。
 使用历史收盘与次日开盘近似成交，不提供未来表现保证。
 
 离线复现只需仓库随附的数据。需要由源库重建创业板输入时运行
@@ -35,12 +35,13 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 import pandas as pd
 
+from trading_cost import BPS, COSTS
+
 import research as r
 from adaptive import Forecast, market_breadth, peer_score
 from capacity import CANDIDATE, CONTROL, summarize
 from cohorts import replay_period
 from continuation import readonly
-from history import COSTS
 from market_data import describe, load_bundle
 from settlement import get_openings, second_prices
 from transfer import START, extract_arrays, from_arrays, load_panel, period_indices
@@ -183,13 +184,14 @@ def setup(data, market, exclude=0):
 def choice(arm, fee, budgets):
     if arm not in ARMS:
         raise ValueError("Unregistered comparison")
+    if fee != BPS:
+        raise ValueError(f"Trading cost is fixed at {BPS} bps per fill")
     key = CONTROL if arm == CONTROL else CANDIDATE
     spec = next(x for x in r.make_specs(r.DEFAULT_CONFIG) if x["strategy"] == key)
     if arm in ("trend_only", "both"):
         spec["model"] = "confirmed"
     if arm in ("breadth_only", "both"):
         spec.update(risk_budget="confirmed", confirmed_exposure=budgets)
-    spec["cost_bps"] = fee
     return spec, arm if arm in ("reserve", "guarded") else "original"
 
 
@@ -366,7 +368,8 @@ def study(data, output):
     np.testing.assert_allclose(observed.turnover, checks.mean_turnover, rtol=0, atol=1e-10)
     bands = intervals(months)
     sensitivity = coverage(data, summary)
-    if len(diagnostics) != 18 or len(sensitivity) != 56:
+    if (len(diagnostics) != len(MARKETS)*len(COSTS)*len(ALTERNATIVES)
+            or len(sensitivity) != 2*len(PERIODS)*len(COSTS)*len(ARMS)):
         raise ValueError("Missing risk or coverage comparison")
     for name, frame in (("comparison", summary), ("months", months), ("signals", signals), ("intervals", bands),
                         ("diagnostics", diagnostics), ("coverage", sensitivity)):
@@ -376,15 +379,15 @@ def study(data, output):
     r.write_json(output/"persistence.json", {
         "passed": True, "starting_rules": BASE_VERSION, "markets": MARKETS, "models": ARMS,
         "accounts": len(summary), "coverage_accounts": len(sensitivity), "monthly_rows": len(months), "periods": PERIODS,
-        "primary": "ChiNext 2018-2025, 15 bp per side, both versus peer_breadth, each from cash.",
+        "primary": "ChiNext 2018-2025, 5 bp per side, both versus peer_breadth, each from cash.",
         "scope": "New universe in this study, shared dates with previous work. No year after 2025.",
-        "draws": "Circular calendar blocks. Joint 95% max-standardized errors across 9 contrasts per fee and block.",
+        "draws": "Circular calendar blocks. Joint 95% max-standardized errors across 9 contrasts per block size.",
         "limitations": "Historical exploration, revised data possible. No guarantee of generalization.",
         "inputs": [describe(data/f) for f in INPUTS],
         "sources": [describe(p) for p in sorted(Path(__file__).parent.glob("*.py"))]})
-    use = summary[(summary["sample"] == "course") & (summary.cost_bps == 15)]
+    use = summary[(summary["sample"] == "course") & (summary.cost_bps == BPS)]
     columns = ["market", "arm", "annualized_return", "annualized_after_product_fees", "max_drawdown", "sharpe_rf0"]
-    print("2018-2025. Returns after 15 bp per side. Percentages except Sharpe.")
+    print("2018-2025. Returns after 5 bp per side. Percentages except Sharpe.")
     print(use[columns].to_string(index=False, formatters={k: "{:.2%}".format for k in columns[2:-1]},
                                  float_format="{:.3f}".format))
     print("These markets share calendar risk. Check all periods and simultaneous intervals.")

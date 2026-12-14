@@ -1,7 +1,7 @@
 """临时股票委托只用信号收盘时的持仓和现金定量，下一交易日收盘撮合一次。
 
-账户的最后两列是基金，计入净值但不交易。只允许单方向调仓，不在同一
-收盘用卖出回款买入。所有委托都保留记录，便于在开盘前排除逆回购占款。
+账户的最后两列是基金，计入净值但不交易。默认只允许单方向调仓。开启双向时
+也不在同一收盘用卖出回款买入。所有委托都保留记录，便于在开盘前排除逆回购占款。
 """
 from __future__ import annotations
 
@@ -15,11 +15,13 @@ from resilience import Fill, Ticket
 
 
 class Dealer:
-    def __init__(self, inputs, restrict=None):
+    def __init__(self, inputs, restrict=None, auction=None, *, two_sided=False):
         if inputs.status.ndim != 2 or inputs.status.shape != inputs.capacity.shape:
             raise ValueError("Misaligned daily stock inputs")
+        self.two_sided = two_sided
         self.inputs = inputs
         self.restrict = restrict
+        self.auction = auction
         self.pending = None
         self.last = -1
         self.log = []
@@ -38,8 +40,8 @@ class Dealer:
         delta = target-held
         # 以净值占比判定方向，避免权重换算回股数时对未动仓位产生尾差委托。
         more, less = delta > 1e-12, delta < -1e-12
-        if more[-2:].any() or less[-2:].any() or (more.any() and less.any()):
-            raise ValueError("Daily orders must be one-way and leave both funds unchanged")
+        if more[-2:].any() or less[-2:].any() or (not self.two_sided and more.any() and less.any()):
+            raise ValueError("Invalid order direction or change in fund position")
 
         participation = cfg["capacity_participation"]
         capital = spec["initial_capital"]
@@ -63,6 +65,8 @@ class Dealer:
             vol = np.zeros_like(limits)
             vol[active] = r.std(axis=0, ddof=1)
             impact = settlement.Impact.build(vol, limits, participation, coefficient)
+        if self.auction is not None:
+            self.held = units.copy()
         self.fee = spec["cost_bps"]/10000
         funded = settlement.reserve_buy(order.buy, order.ceiling, cash, limits, self.fee, impact)
         maximum = np.divide(limits, order.ceiling, out=np.zeros_like(limits), where=order.ceiling > 0)
@@ -93,14 +97,34 @@ class Dealer:
         sell = np.where(can_sell, ticket.sell, 0.)
         proceeds = np.where(can_sell, mark, 0.)*sell
         buy, spend = settlement.match_buy(ticket.funded, mark, can_buy, fee)
+        if self.auction is not None:
+            buy, sell = self.auction.apply(i, "between", mark, buy, sell, self.held)
+            spend, proceeds = buy*mark, sell*mark
+        return self.finish(ticket, date, buy, sell, spend, proceeds)
+
+    def finish(self, ticket, date, buy, sell, spend, proceeds, *, full_rate=False):
+        """统一核算委托份额和现金。分时补单可按该日冲击费率的上界计费。"""
+        if (ticket is None or ticket is not self.pending
+                or not buy.shape == sell.shape == spend.shape == proceeds.shape == ticket.sell.shape
+                or not np.isfinite([buy, sell, spend, proceeds]).all()
+                or min(buy.min(), sell.min(), spend.min(), proceeds.min()) < 0.
+                or ((buy > 0.) != (spend > 0.)).any() or ((sell > 0.) != (proceeds > 0.)).any()
+                or ((buy > 0.) & (sell > 0.)).any() or (buy > ticket.funded.units+1.e-10).any()
+                or (sell > ticket.sell+1.e-10).any() or (spend > buy*ticket.order.ceiling+1.e-10).any()
+                or (proceeds > sell*ticket.order.ceiling+1.e-10).any()):
+            raise ArithmeticError("Invalid funded equity settlement")
+        fee = self.fee
         bought, sold = float(spend.sum()), float(proceeds.sum())
         traded = spend+proceeds
         limits = ticket.order.limits
-        if (traded > limits+1e-12).any() or traded[-2:].any() or min(bought, sold) > 0.:
+        if (traded > limits+1e-12).any() or traded[-2:].any() or (not self.two_sided and min(bought, sold) > 0.):
             raise ArithmeticError("Inconsistent daily stock fill")
         utilization = np.divide(traded, limits, out=np.zeros_like(traded), where=limits > 0)
         impact = ticket.impact
-        bi, si = (0., 0.) if impact is None else (impact.charge(spend), impact.charge(proceeds))
+        if impact is not None and full_rate:
+            bi, si = float(spend@impact.rate_cap), float(proceeds@impact.rate_cap)
+        else:
+            bi, si = (0., 0.) if impact is None else (impact.charge(spend), impact.charge(proceeds))
         if bought*(1+fee)+bi > ticket.funded.reserve+1e-11 or sold*(1-fee) < si-1e-11:
             raise ArithmeticError("Insufficient funds for trading costs")
         self.log.append(dict(date=date, index=ticket.index, base=ticket.current, before=ticket.current,

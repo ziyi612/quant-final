@@ -10,7 +10,7 @@
 comparisons 对照旧月度策略 monthly、前轮候选 ordered_trigger、关闭月中调仓的 neighbors_monthly。
 拆解表 ablations 另测月度版对旧月度策略，以及保留原仓位控制和留仓缓冲、只改变选股评分
 的 neighbors_retention。后者是看过主要比较后增加的归因，不能当未见数据或升版依据。
-两种费用均为单边，净收益已扣交易成本，产品费用另列。换手按月合并两次调仓。
+每笔成交收取万分之五，净收益已扣交易成本，产品费用另列。换手按月合并两次调仓。
 回撤差为正、尾部损失差为负代表改善。相邻三年起点重叠。区间与逐年剔除见 intramonth.py。
 
 2018–2025 月末筛过 14 种方向和 8 种混合。月中和其他主要历史样本也在旧研究中使用过。
@@ -30,6 +30,8 @@ from itertools import product
 
 import numpy as np
 import pandas as pd
+
+from trading_cost import BPS, COSTS
 
 import breadth
 import gem_mid
@@ -77,10 +79,10 @@ def enrich(panels, stats, *, all_signals=False):
 
 
 def samples(market):
-    yield from ((s, a, b, fee) for (s, a, b), fee in product(ps.periods(market, "regular"), ps.h.COSTS))
-    yield "tight", *ps.p.PERIODS["course"], 50
+    yield from ((s, a, b, fee) for (s, a, b), fee in product(ps.periods(market, "regular"), COSTS))
+    yield "tight", *ps.p.PERIODS["course"], BPS
     if market == "chinext":
-        for fee in ps.h.COSTS:
+        for fee in COSTS:
             yield "archive", gem_mid.FIRST, gem_mid.LAST, fee
 
 
@@ -151,11 +153,11 @@ def decide(tables):
             wins = gains if name in ("course", "tight") else preserved
             tests[f"{reference}_{name}"] = bool(wins[x["sample"].eq(name)].all())
         cohorts = launches[launches.phase.eq("all") & launches.reference.eq(reference)]
-        if len(cohorts) != 2 or set(cohorts.cost_bps) != set(ps.h.COSTS) or not cohorts.windows.eq(43).all():
+        if len(cohorts) != len(COSTS) or set(cohorts.cost_bps) != set(COSTS) or not cohorts.windows.eq(43).all():
             raise ValueError("Missing three-year cohorts")
         tests[reference+"_cohorts"] = bool((cohorts.joint_wins.ge(22) & cohorts.matched_median.gt(0)).all())
     from peer_panels import MARKETS, SIZES
-    expected = set(product(MARKETS, ps.h.COSTS, ("all", "individual", TRIAL)))
+    expected = set(product(MARKETS, COSTS, ("all", "individual", TRIAL)))
     got = set(probes[["market", "cost_bps", "rule"]].itertuples(index=False, name=None))
     if (expected != got or len(got) != len(probes)
             or not probes.months.eq(probes.market.map(dict(zip(MARKETS, SIZES, strict=True)))).all()):
@@ -164,7 +166,7 @@ def decide(tables):
     passing = []
     for m in MARKETS:
         holds = []
-        for fee in ps.h.COSTS:
+        for fee in COSTS:
             a = items.loc[m, fee, TRIAL]
             for ref in ("all", "individual"):
                 b = items.loc[m, fee, ref]
@@ -199,5 +201,5 @@ def study(data, output):
                      inputs=[describe(data/(f+".npz")) for f in files], rows={k: len(t) for k, t in tables.items()}))
     x = tables["accounts"]
     cols = ["market", "rule", "annualized_return", "sharpe_rf0", "max_drawdown", "worst_5pct_loss", "mean_turnover"]
-    print(x.loc[x["sample"].eq("course") & x.cost_bps.eq(15), cols].round(5).to_string(index=False))
+    print(x.loc[x["sample"].eq("course") & x.cost_bps.eq(BPS), cols].round(5).to_string(index=False))
     print("Research gates", decision, output)

@@ -18,7 +18,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from trading_cost import BPS
+
 import balanced
+import diversified
 import execution
 import guard_transfer as gt
 import rotation_transfer as kr
@@ -63,9 +66,13 @@ def account(market, observations, tape, fee_bps, *, band, carry=False, rule="dai
     start = observations[0][0]
     first = {i: ids for i, ids, _ in observations}
     signals = pd.RangeIndex(start, len(market.days)-1)
-    if (band not in (.15, .30) or not 0 <= fee_bps < 10000 or start < 63 or not len(signals)
+    bands = np.asarray(band, dtype=float)
+    if bands.ndim == 0:
+        bands = np.full(len(market.days), float(bands))
+    if (bands.shape != (len(market.days),) or not np.isin(bands, [.12, .15, .30]).all()
+            or not 0 <= fee_bps < 10000 or start < 63 or not len(signals)
             or len(first) != len(observations) or not set(first).issubset(signals)
-            or rule not in ("full", "daily", "cushion") or not tape.index.is_unique
+            or rule not in ("full", "daily", "cushion", "monthly", "diversified") or not tape.index.is_unique
             or not tape["limit"].reindex(signals).between(0., 1.).all()):
         raise ValueError("Invalid archive, daily limits or costs")
     cushion = balanced.Cushion() if rule == "cushion" else None
@@ -77,10 +84,12 @@ def account(market, observations, tape, fee_bps, *, band, carry=False, rule="dai
     fee = fee_bps/10000
     held = np.zeros(len(market.codes))
     cash = 1.
-    upper = np.full_like(held, 1.+band)
+    adjustment = diversified.Adjustment() if rule == "diversified" else None
     prices = np.ones_like(held)
     rows = []
     for i in signals:
+        band = bands[i+1]
+        upper = np.full_like(held, 1.+band)
         monthly = i in first
         if monthly:
             ids = first[i]
@@ -90,7 +99,10 @@ def account(market, observations, tape, fee_bps, *, band, carry=False, rule="dai
         else:
             limit = 1. if rule == "full" else tape.at[i, "limit"]
         current = held.sum()/before
-        goal = target(held/before, ids, limit, monthly)
+        allow = monthly or rule != "monthly"
+        if adjustment is not None:
+            allow = adjustment.allow(limit, monthly)
+        goal = target(held/before, ids, limit, monthly) if allow else None
         if goal is not None:
             adv = market.data[3, i-19:i+1].mean(axis=0, dtype=float)/1000
             maximum = trade_limits(adv, kr.CAPITAL, .05)
@@ -140,7 +152,7 @@ def study(folder, output):
         for board, venue in enumerate(kr.VENUES, 1):
             obs = universes(kr.observations(market, board, start=start, months=months))
             tape = balanced.market_path(market.marks, obs)
-            for fee, carry in ((15, False), (50, False), (15, True)):
+            for fee, carry in ((BPS, False), (BPS, True)):
                 key = dict(board=venue, start=start, end=str(market.days[-1].date()),
                            cost_bps=fee, assumption="carry" if carry else "loss")
                 stats = {}

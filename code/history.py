@@ -17,6 +17,8 @@ import json
 from contextlib import closing
 from pathlib import Path
 
+from trading_cost import BPS, COSTS
+
 import numpy as np
 import pandas as pd
 
@@ -77,7 +79,6 @@ def load(path, market):
     return b, adv, dict(zip(calendar[first+1], zip(prices, flags)))
 
 
-COSTS = (15, 50)
 KEYS = ["market", "strategy", "cost_bps"]
 
 
@@ -381,7 +382,7 @@ def audit(root, expected_input, params, path):
         k = row.market, row.strategy, row.cost_bps
         check_metrics(row, paths[k], paths[row.market, CONTROL, row.cost_bps], trades[k],
                       coverage_by_market[row.market], dates, levels, annual)
-    selected = daily[daily.cost_bps.eq(15) & daily["sample"].eq("archive")]
+    selected = daily[daily.cost_bps.eq(BPS) & daily["sample"].eq("archive")]
     transfer_evidence(root, selected[selected.market.eq("sh")], selected[selected.market.eq("sz")],
                       annual, prefix="history", samples=("archive",))
     return {"passed": True, "paths": len(keys), "comparisons": len(summary), "daily_rows": len(daily),
@@ -404,7 +405,8 @@ def main():
         pack(args.bars, args.financial, args.destination)
     else:
         study(args.output, args.path)
-        print("Replayed 16 fixed historical paths through January 2016. See history_comparison.csv.")
+        paths = len(MARKETS)*len(STYLES)*len(COSTS)
+        print(f"Replayed {paths} fixed historical paths through January 2016. See history_comparison.csv.")
         if not args.defer_audit:
             print(audit(args.output, describe(args.path), r.DEFAULT_CONFIG, args.path))
 

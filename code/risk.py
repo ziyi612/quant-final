@@ -29,9 +29,9 @@ from liquidation import market_inputs
 from market_data import describe
 from robustness import CANDIDATE
 from settlement import replay
+from trading_cost import COSTS
 
 POLICIES = ("original", "volatility", "split", "inventory", "recheck")
-COSTS = (15, 50)
 KEYS = ["market", "sample", "policy", "cost_bps"]
 SAMPLES = ("archive", "bridge", "earlier", "course", "carry", "cash")
 LONG = ("archive", "earlier", "course")

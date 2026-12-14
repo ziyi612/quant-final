@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-
+from trading_cost import BPS, COSTS, RATE
 from market_data import month_ends
 from pressure import features, conviction
 
@@ -119,7 +119,9 @@ def settle(baskets, bps):
     if (baskets.shape != (2, 5) or not np.isfinite(baskets).all() or (baskets < 0).any()
             or not np.allclose(baskets[:, :3].sum(1), 1., rtol=0., atol=1e-10)):
         raise ValueError("Invalid basket values")
-    fee = bps/10000
+    if bps != BPS:
+        raise ValueError(f"Trading cost is fixed at {BPS} bps per fill")
+    fee = RATE
     cash, _, frozen, tradable, stuck = baskets.T
     zero = cash + tradable*(1-fee)/(1+fee) - 1
     net = zero + stuck/(1+fee)
@@ -139,7 +141,7 @@ def check(path):
                     or (anchors[1:, 1] < anchors[:-1, 2]).any() or anchors[-1, 2] >= np.datetime64("2026-01-01")):
                 raise ValueError("Misaligned external observations")
             for (signal, first, last), n, frame in zip(anchors, counts, records, strict=True):
-                for fee in (15, 50):
+                for fee in COSTS:
                     rows.append(dict(market=name, gaps=gaps, signal=signal, entry=first, exit=last,
                                      stocks=int(n), cost_bps=fee, **settle(frame, fee)))
     return pd.DataFrame(rows)

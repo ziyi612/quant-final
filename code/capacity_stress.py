@@ -7,6 +7,8 @@
 from itertools import product
 from pathlib import Path
 
+from trading_cost import BPS
+
 import numpy as np
 import pandas as pd
 
@@ -107,6 +109,6 @@ def study(output, data):
         "source": describe(Path(__file__)), "execution": "next_open",
         "inputs": [describe(data/x) for x in ("market.npz", "transfer.npz", "auctions.npz")],
         "scope": "2018-2025, start in cash. No re-scaling after the initial deposit.",
-        "cost": "15 bps per side plus kappa times daily volatility times square root of fill divided by ADV.",
+        "cost": f"{BPS} bps per side plus kappa times daily volatility times square root of fill divided by ADV.",
         "limits": "Uncalibrated per-auction impact. May overlap the base cost. No product fees."})
     print(f"See {(output/'capacity_stress_comparison.csv').resolve()}")

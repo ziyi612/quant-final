@@ -1,5 +1,6 @@
 """手算仓位、未来信息隔离和独立输入检验。"""
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import sys
 import unittest
@@ -11,14 +12,32 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/"code"))
 
 import breadth
+import breadth_study
 import extra_global
 import global_check
 import market_data
 import research as r
 import sh_recent
+import sweep_study
 
 
 class BreadthTests(unittest.TestCase):
+    def test_fixed_cost_and_empty_transaction_log(self):
+        scenarios = list(sweep_study.scenarios())
+        self.assertEqual(len(scenarios), 9)
+        self.assertEqual({fee for *_, fee in scenarios}, {5})
+        empty = pd.DataFrame(columns=["principal", "fee"])
+        with TemporaryDirectory() as folder:
+            out = Path(folder)
+            with self.assertRaises(ValueError):
+                breadth_study.save({"transactions": empty}, out)
+            with self.assertRaises(ValueError):
+                breadth_study.save({"transactions": pd.DataFrame()}, out, allow_empty=("transactions",))
+            breadth_study.save({"transactions": empty}, out, allow_empty=("transactions",))
+            saved = pd.read_csv(out/"transactions.csv")
+            self.assertEqual(list(saved), ["principal", "fee"])
+            self.assertTrue(saved.empty)
+
     def test_slowdown_and_stress(self):
         # 季度八成上涨、月度两成上涨、波动不变。趋势衰减为 0.6。
         z = breadth.budgets(.9, .5, .2, .8, .01, .01)

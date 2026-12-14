@@ -17,6 +17,8 @@ from forward import AS_OF, check_forward
 from robustness import CANDIDATE, CONTROL, score_attribution, score_audit
 from market_data import Bundle, describe, load_bundle, sha256, month_ends, auction_bands, price_limits
 
+from trading_cost import BPS
+
 import numpy as np
 import pandas as pd
 from scipy.stats import rankdata
@@ -47,8 +49,7 @@ DEFAULT_CONFIG = {
     "main_holdings": 100,
     "inverse_volatility_weight_cap": 0.02,
     "buffer_multiple": 1.5,
-    "one_way_cost_bps": 15,
-    "cost_scenarios_bps": [5, 30, 50],
+    "one_way_cost_bps": BPS,
     "holdings_scenarios": [50, 150],
     "approximate_price_limit_filter": True,
     "mainboard_limit_proxy": 0.098,
@@ -352,20 +353,26 @@ def trade_masks(bundle: Bundle, i: int, cfg: dict, *, bands=None) -> tuple:
     return can.copy(), can.copy()
 
 
+def check_fee(cfg: dict) -> None:
+    if cfg["one_way_cost_bps"] != BPS or "cost_scenarios_bps" in cfg:
+        raise ValueError(f"Trading cost is fixed at {BPS} bps on each purchase and sale")
+
+
 def make_specs(cfg: dict) -> list[dict]:
+    check_fee(cfg)
     baseline = np.array([cfg["baseline_factor_weights"].get(factor, 0) for factor in FACTORS], dtype=float)
     research = np.array([cfg["research_factor_weights"].get(factor, 0) for factor in FACTORS], dtype=float)
     for weights in [baseline, research]:
         if (weights < 0).any() or not np.isclose(weights.sum(), 1):
             raise ValueError("Factor weights must be nonnegative and sum to one")
-    def spec(name, weights, n=None, buffer=None, bps=None, terminal="zero", allocation="equal",
+    def spec(name, weights, n=None, buffer=None, terminal="zero", allocation="equal",
              model=None, risk_budget=False, capital=0):
         return {"strategy": name, "weights": weights,
                 "allocation": allocation, "model": model, "risk_budget": risk_budget,
                 "initial_capital": capital,
                 "holdings": cfg["main_holdings"] if n is None else n,
                 "buffer": cfg["buffer_multiple"] if buffer is None else buffer,
-                "cost_bps": cfg["one_way_cost_bps"] if bps is None else bps, "terminal": terminal}
+                "cost_bps": BPS, "terminal": terminal}
     without_momentum, without_lowvol = research.copy(), research.copy()
     without_momentum[2], without_lowvol[3] = 0, 0
     without_momentum /= without_momentum.sum()
@@ -376,19 +383,14 @@ def make_specs(cfg: dict) -> list[dict]:
               spec("research_no_lowvol", without_lowvol)]
     for n in cfg["holdings_scenarios"]:
         result.append(spec(f"research_n{n}", research, n=n))
-    for bps in cfg["cost_scenarios_bps"]:
-        for model, weights in [("baseline", baseline), ("research", research)]:
-            result.append(spec(f"{model}_cost{bps}bp", weights, bps=bps))
     for model, weights in [("baseline", baseline), ("research", research)]:
         result.append(spec(f"{model}_terminal_upper", weights, terminal="last_mark_cash"))
     result.append(spec("research_iv", research, allocation="inverse_volatility"))
-    for bps in cfg["cost_scenarios_bps"]:
-        result.append(spec(f"research_iv_cost{bps}bp", research, bps=bps, allocation="inverse_volatility"))
     # 对照组只改变一个环节。所有新方案均受相同的事前成交额限制。
     capital = cfg["initial_capital_rmb"]
 
-    def constrained(name, model=None, risk=False, bps=None, size=capital, terminal="zero"):
-        return spec(name, research, bps=bps, allocation="inverse_volatility",
+    def constrained(name, model=None, risk=False, size=capital, terminal="zero"):
+        return spec(name, research, allocation="inverse_volatility",
                     model=model, risk_budget=risk, capital=size, terminal=terminal)
 
     result.extend([
@@ -416,11 +418,6 @@ def make_specs(cfg: dict) -> list[dict]:
         constrained("adaptive_large", "central", True, size=capital * 3),
         constrained("adaptive_terminal_upper", "central", True, terminal="last_mark_cash"),
     ])
-    for bp in cfg["cost_scenarios_bps"]:
-        result.extend([constrained(f"peer_breadth_cost{bp}bp", "peer5", "breadth", bps=bp),
-                       constrained(f"anchor_cost{bp}bp", "anchor_central", bps=bp),
-                       constrained(f"research_iv_capacity_cost{bp}bp", bps=bp),
-                       constrained(f"adaptive_risk_cost{bp}bp", "central", True, bps=bp)])
     return result
 
 
@@ -817,6 +814,7 @@ def load_config(config_path: Path | None, data_dir: Path | None, benchmark_path:
     if config_path is not None:
         overrides = json.loads(config_path.read_text(encoding="utf-8-sig"))
         cfg.update(overrides)
+    check_fee(cfg)
     for field in ("data_dir", "benchmark_path"):
         if cfg[field] is not None:
             base = config_path.resolve().parent if field in overrides else project
@@ -837,8 +835,7 @@ def load_config(config_path: Path | None, data_dir: Path | None, benchmark_path:
             or cfg["main_holdings"] <= 0 or cfg["buffer_multiple"] < 1
             or not 0 < cfg["inverse_volatility_weight_cap"] <= 1
             or not 0 < cfg["momentum_short_skip"] < cfg["history_window"]
-            or not 2 <= cfg["volatility_min_observations"] <= cfg["volatility_window"] <= cfg["history_window"]
-            or cfg["one_way_cost_bps"] < 0 or min(cfg["cost_scenarios_bps"], default=0) < 0):
+            or not 2 <= cfg["volatility_min_observations"] <= cfg["volatility_window"] <= cfg["history_window"]):
         raise ValueError("Invalid risk, history, capital, fee or liquidity settings")
     return cfg
 

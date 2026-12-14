@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from trading_cost import BPS, RATE, COSTS
+
 import numpy as np
 import pandas as pd
 
@@ -178,8 +180,9 @@ def audit_execution(root: Path, daily: pd.DataFrame, params: dict) -> dict:
     np.testing.assert_allclose(limits.filled_rmb + limits.unfilled_rmb, limits.requested_rmb,
                                rtol=1e-9, atol=.01)
     metrics = pd.read_csv(root / "performance_metrics.csv")
-    bps = metrics[(metrics.period == "full") & (metrics.return_type == "net")].set_index("strategy").cost_bps
-    fee = (daily.buy_nav_units + daily.sell_nav_units) * daily.strategy.map(bps) / 10000
+    if params["one_way_cost_bps"] != BPS or not metrics.cost_bps.eq(BPS).all():
+        raise ValueError("Unexpected fees in portfolio results")
+    fee = (daily.buy_nav_units + daily.sell_nav_units) * RATE
     np.testing.assert_allclose(fee, daily.transaction_cost_nav_units, atol=1e-11)
     parts = pd.read_csv(root / "peer_attribution.csv")
     np.testing.assert_allclose(parts[["intercept", "value_bp", "small_size", "momentum_12_1",
@@ -216,8 +219,7 @@ def audit_replication(root: Path, params: dict, reference: dict) -> dict:
     for name in meta["models"]:
         expected.add(("earlier", name, "staged", fees))
         for sample in ("course", "carry", "cash"):
-            for cost in (fees, 50):
-                expected.add((sample, name, "staged", cost))
+            expected.add((sample, name, "staged", fees))
             if name in (CANDIDATE, CONTROL, "sliding", "deletion"):
                 for mode in ("close_target", "signal_units"):
                     expected.add((sample, name, mode, fees))
@@ -322,10 +324,10 @@ def audit_transfer(root: Path, expected_input: dict, params: dict) -> dict:
     daily = pd.read_csv(root / "transfer_daily.csv", parse_dates=["date"])
     logs = pd.read_csv(root / "transfer_rebalances.csv", parse_dates=["date", "signal_date"])
     reference = pd.read_csv(root / "execution_daily.csv", parse_dates=["date"])
-    reference = reference[reference.execution.eq("staged") & reference.cost_bps.eq(15)]
+    reference = reference[reference.execution.eq("staged") & reference.cost_bps.eq(BPS)]
     keys = ["sample", "strategy", "cost_bps", "terminal"]
     names = set(reference.strategy)
-    conditions = {(15, "zero"), (50, "zero"), (15, "last_mark_cash")}
+    conditions = {(BPS, "zero"), (BPS, "last_mark_cash")}
     required = {(s, name, *cost) for name in names for s in ("earlier", "course") for cost in conditions}
     groups = {k: v for k, v in daily.groupby(keys)}
     trades = {k: v for k, v in logs.groupby(keys)}
@@ -368,7 +370,7 @@ def audit_transfer(root: Path, expected_input: dict, params: dict) -> dict:
                                     np.sqrt(annual)*ret.mean()/ret.std(ddof=1)], rtol=0, atol=1e-9)
     if max(errors) > 1e-9:
         raise ArithmeticError("Transfer daily returns differ from NAV")
-    points = daily[daily.cost_bps.eq(15) & daily.terminal.eq("zero")]
+    points = daily[daily.cost_bps.eq(BPS) & daily.terminal.eq("zero")]
     transfer_evidence(root, reference, points, params["annual_trading_days"])
     return {"scenarios": len(summary), "daily_rows": len(daily), "rebalances": len(logs),
             "max_return_error": max(errors), "passed": True}
@@ -488,9 +490,9 @@ def timing_diagnostic(root, paths, logs, annual):
     rows = []
     for market in ("sh", "sz"):
         for sample in ("earlier", "course"):
-            key = (market, sample, "peer", "next_open", 15)
+            key = (market, sample, "peer", "next_open", BPS)
             daily = paths[key].reset_index(drop=True)
-            orders = logs[market, sample, CANDIDATE, "next_open", 15]
+            orders = logs[market, sample, CANDIDATE, "next_open", BPS]
             first = pd.Index(daily.date).get_indexer(orders.date)
             targets = orders.target.to_numpy()
             prices = daily.nav.to_numpy()
@@ -522,13 +524,13 @@ def audit_settlement(root: Path, expected_input: dict, params: dict) -> dict:
     daily = pd.read_csv(root/"settlement_daily.csv", parse_dates=["date"])
     trades = pd.read_csv(root/"settlement_rebalances.csv", parse_dates=["signal_date", "date", "completion"])
     single = pd.read_csv(root/"execution_daily.csv", parse_dates=["date"])
-    single = single[single.strategy.eq(CONTROL) & single.execution.eq("staged") & single.cost_bps.eq(15)]
+    single = single[single.strategy.eq(CONTROL) & single.execution.eq("staged") & single.cost_bps.eq(BPS)]
     keys = ["market", "sample", "strategy", "execution", "cost_bps"]
     paths = dict(iter(daily.groupby(keys)))
     logs = dict(iter(trades.groupby(keys)))
     expect = {(m, s, name, mode, fee) for m in ("sh", "sz")
               for s in (("earlier", "course", "cash", "carry") if m == "sh" else ("earlier", "course"))
-              for name in STYLES for mode in ("next_open", "next_close") for fee in (15, 50)}
+              for name in STYLES for mode in ("next_open", "next_close") for fee in COSTS}
     if (len(summary) != meta["scenarios"] or set(paths) != expect or set(logs) != expect
             or summary.duplicated(keys).any() or set(summary.set_index(keys).index) != expect):
         raise ValueError("Incomplete settlement comparison")
@@ -598,7 +600,7 @@ def audit_settlement(root: Path, expected_input: dict, params: dict) -> dict:
                               "measure": statistic, "selection_effect": score, "breadth_effect": exposure,
                               "interaction_before_sharing": both-selection-risk+base, "total_difference": both-base})
     pd.DataFrame(decomposition).to_csv(root/"settlement_decomposition.csv", index=False, float_format="%.12g")
-    same = daily[daily.execution.eq("next_open") & daily.cost_bps.eq(15)]
+    same = daily[daily.execution.eq("next_open") & daily.cost_bps.eq(BPS)]
     transfer_evidence(root, same[same.market.eq("sh")], same[same.market.eq("sz")], annual, prefix="settlement")
     return {"scenarios": len(summary), "daily_rows": len(daily), "rebalances": len(trades),
             "max_cash_error": max_error, "passed": True}

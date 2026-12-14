@@ -29,6 +29,7 @@ from market_data import dated_rows
 
 GROUPS = {"regular": ("regular", "eighth", "fourth", "late"), "archive": ("archive",), "crisis": ("crisis",)}
 SOURCES = {key: name for name, keys in GROUPS.items() for key in keys}
+SOURCES["sixth"] = SOURCES["jitter"] = "regular"
 
 
 def markets(sample):
@@ -54,7 +55,7 @@ def _early(data, market):
 def load(data, sample):
     if sample == "crisis":
         return [_early(data, m) for m in markets(sample)]
-    if sample in ("eighth", "late"):
+    if sample in ("eighth", "late", "sixth", "jitter"):
         items = []
         for m in markets(sample):
             p, q = fourth.inputs(data, m, variant=sample)
@@ -185,10 +186,21 @@ def read(data, sample, p, reports):
         days, codes = pd.DatetimeIndex(f["dates"]), pd.Index(f["codes"])
         cols = codes.get_indexer(b.codes)
         flag, volume = f["status"], f["capacity"]
-        tape = f[sample+"_values"]
+        if sample in ("sixth", "jitter"):
+            with np.load(data/(sample+".npz"), allow_pickle=False) as single:
+                # 只读取所需的三项量价排名，其余两列沿用 0 编码为缺失。
+                tape = np.zeros((len(dates), 5, len(cols)), dtype=np.uint16)
+                observed = single[sample+"_flow"]
+                if observed.dtype != np.uint16 or observed.shape != (len(dates), 3, len(cols)):
+                    raise ValueError("Invalid flow indicators")
+                tape[:, [0, 2, 3]] = observed
+                symbols, calendar = single[sample+"_codes"], single[sample+"_days"]
+        else:
+            tape = f[sample+"_values"]
+            symbols, calendar = f[sample+"_codes"], f[sample+"_days"]
         if (not days.is_unique or not days.is_monotonic_increasing or days[-1].year > 2025 or
                 not days[:len(b.dates)].equals(b.dates) or (cols < 0).any() or not codes.is_unique or
-                not np.array_equal(f[sample+"_codes"], b.codes) or not dates.equals(pd.DatetimeIndex(f[sample+"_days"])) or
+                not np.array_equal(symbols, b.codes) or not dates.equals(pd.DatetimeIndex(calendar)) or
                 not dates.equals(b.dates[[s.index for s in ss]]) or not dates.is_unique or
                 tape.shape != (len(dates), 5, len(cols)) or tape.dtype != np.uint16 or
                 flag.shape != (len(days), len(codes)) or flag.shape != volume.shape or

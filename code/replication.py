@@ -259,13 +259,9 @@ def compare(bundle, cfg, x, output: Path):
     for name, base in portfolio_models(cfg).items():
         early = simulate(bundle, earlier, forecasts, base, old, openings, "staged")
         retain("earlier", base, "staged", early, bundle)
-        experiments = [(m, base["cost_bps"]) for m in ("close_target", "signal_units", "staged")]
-        if "months" in base:
-            experiments = [("staged", base["cost_bps"])]
-        if base["cost_bps"] != 50:
-            experiments.append(("staged", 50))
-        for mode, bps in experiments:
-            spec = dict(base, cost_bps=bps)
+        modes = ("staged",) if "months" in base else ("close_target", "signal_units", "staged")
+        for mode in modes:
+            spec = base.copy()
             main = simulate(bundle, past, forecasts, spec, cfg, openings, mode)
             if mode == "close_target" and name in (CANDIDATE, CONTROL):
                 comparison = original[original.strategy == name]

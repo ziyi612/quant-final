@@ -100,6 +100,14 @@ def order_summary(records, regular):
     return records[columns].assign(mid=mid)
 
 
+def validate_accounts(results):
+    expected = [(method, rule, *case) for method in ("standard", "rounded")
+                for rule in ("unified", "net", "joint", "guarded") for case in base.cases("review")]
+    fields = ["auction", "rule", "capital", "cost_bps", "severe"]
+    if sorted(results[fields].itertuples(index=False, name=None)) != sorted(expected):
+        raise ValueError("Missing matched portfolios")
+
+
 def evaluate(data, entries, old, history):
     panel, group = ri.panel(entries, "regular")
     old.update(previously_seen(panel))
@@ -141,12 +149,13 @@ def evaluate(data, entries, old, history):
                     drift.append(records[fields].assign(**key))
             print("New listings", method, capital, fee, flush=True)
     results = pd.DataFrame(accounts)
-    if len(results) != 24 or results.duplicated(["rule", "auction", "capital", "cost_bps"]).any():
-        raise ValueError("Missing matched portfolios")
+    validate_accounts(results)
+    daily = pd.concat(days, ignore_index=True)
+    base.check_costs(daily)
     info = dict(stock_codes=int(members.sum()), eligible_codes=int(np.logical_or.reduce(
         [s.eligible & members for s in dates]).sum()), old_codes=int(len(old)), freeze=str(net.FREEZE.date()),
         start=START, end=END, shared_market_signals=True, independent_time=False, prior_prices_seen=True)
-    return dict(accounts=results, coverage=counts, daily=pd.concat(days, ignore_index=True),
+    return dict(accounts=results, coverage=counts, daily=daily,
                 scheduled=pd.concat(orders, ignore_index=True), drift=pd.concat(drift, ignore_index=True)), info
 
 

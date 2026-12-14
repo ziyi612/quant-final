@@ -10,6 +10,8 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
+from trading_cost import BPS
+
 import numpy as np
 import pandas as pd
 
@@ -152,7 +154,7 @@ def match_buy(order, price, can_buy, fee):
 
 
 def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, opening_positions=None, target_rule=None,
-           buy_policy=None, overlay=None, between=None):
+           buy_policy=None, overlay=None, between=None, auction=None):
     """首日收盘只能用原现金买入。余单在次日开盘或收盘结算，两个交易日共用一次限额。"""
     import research as r
     from adaptive import trade_limits
@@ -160,6 +162,20 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
 
     if mode not in ("next_open", "next_close"):
         raise ValueError("Unrecognized second auction")
+    if auction is not None:
+        auction.start(b, spec, cfg, mode)
+    intraday_match = getattr(auction, "match_equity", None)
+    retry_sales = getattr(auction, "retry_sales", False)
+    session_available = intraday_match is not None and (mode == "next_close" or
+                                                        getattr(auction, "full_stock_session", False))
+    if retry_sales and not session_available:
+        raise ValueError("Sale retry requires a complete intraday venue")
+    extra_match = getattr(between, "settle_session", None)
+    if intraday_match is not None and (overlay is not None or
+            (between is not None and getattr(between, "enabled", True) and extra_match is None)):
+        raise ValueError("Cannot combine intraday fills with daily rebalancing")
+    if extra_match is not None and not session_available:
+        raise ValueError("Standing orders require continuous trading")
     # between 只在两日换仓之外接管订单，不得改写已经过联合风控的目标。
     daily_rule = overlay if between is None else between
     if overlay is not None and any(x is not None for x in (target_rule, buy_policy, between)):
@@ -171,6 +187,13 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
             or any(b.dates[i+1] not in prices or s.index+1 != i or i+1 in schedule
                    for i, s in schedule.items())):
         raise ValueError("Missing or misaligned second session")
+    # 独立复验允许尾段改用另一种股票撮合，开关须在一整轮委托开始之前生效。
+    active_from = getattr(auction, "active_from", start)
+    if (not isinstance(active_from, (int, np.integer)) or not start <= active_from < end
+            or active_from-1 in schedule):
+        raise ValueError("Execution window splits an order")
+    venue = auction
+    enable_sales = retry_sales
     units, cash = (np.zeros(len(b.codes)), 1.) if initial is None else (initial[0].copy(), initial[1])
     previous = float(cash + units @ b.marks[start-1])
     fee = spec["cost_bps"]/10000
@@ -181,6 +204,9 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
     ceilings = tuple(np.where(bands[3], 1.3, np.where(wide, 1.2, 1.1)) for wide in bands[:2])
     daily, records = [], []
     for i in range(start, end):
+        auction = venue if i >= active_from else None
+        retry_sales = enable_sales and auction is not None
+        intraday_match = getattr(auction, "match_equity", None)
         date = b.dates[i]
         if between is not None:
             between.observe(i-1, previous)
@@ -189,6 +215,9 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
         if i in schedule:
             signal = schedule[i]
             upper = ceilings[int(date >= REFORM)]
+            ranking = getattr(target_rule, "ranking", None)
+            if ranking is not None:
+                ranking.prepare(signal, units, cash, b.marks[i-1], spec, cfg, upper)
             _, selected, weights, _, _ = r.allocation(signal, units > 0, spec, cfg, b, forecasts, nav=previous)
             limits = trade_limits(signal.adv, spec["initial_capital"], cfg["capacity_participation"])
             target = np.zeros_like(units)
@@ -213,8 +242,26 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
         if daily_rule is not None and i not in schedule and i-1 not in schedule:
             # 第 i 日交易前只传到 i-1 日收盘，预留现金后才能读取当日成交状态与价格。
             extra = daily_rule.prepare(i-1, units, cash, b.marks[:i], spec, cfg, ceilings[int(date >= REFORM)])
+            if extra is not None and extra_match is not None and intraday_match is None:
+                raise ValueError("Standing order submitted before session activation")
         ended = b.out <= np.datetime64(date.date())
         units[ended] = 0.
+        # 盘中委托只传上一收盘价、已批准订单、持仓和退出状态，不能用当天收盘筛选股票。
+        fund_match = getattr(auction, "match_funds", None)
+        if fund_match is not None and (intraday_match is None or mode != "next_close"):
+            raise ValueError("Unsupported joint execution")
+        if intraday_match is not None:
+            if i in schedule:
+                session = intraday_match(i, "first", b.marks[i-1], first_buy, sell_order, units, ended)
+                if fund_match is not None:
+                    etfs = fund_match(i, "first", b.marks[i-1], first_buy, sell_order, units, ended)
+            elif i-1 in schedule:
+                session = intraday_match(i, mode, b.marks[i-1], second_buy, residual_sale, units, ended)
+                if fund_match is not None:
+                    etfs = fund_match(i, mode, b.marks[i-1], second_buy, residual_sale, units, ended)
+            elif extra is not None:
+                session = intraday_match(i, "between", b.marks[i-1], extra.funded, extra.sell, units, ended)
+                fill = extra_match(extra, i, date, fee, session)
         mark = b.marks[i]
         pre = float(cash + units @ mark)
         bought = sold = intraday = reserved = buy_impact = sell_impact = 0.
@@ -224,9 +271,19 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
             if hasattr(b, "restrict_auction"):
                 can_buy = b.restrict_auction(date, "buy", can_buy)
                 can_sell = b.restrict_auction(date, "sell", can_sell)
+            if intraday_match is not None:
+                can_buy[:-2] = can_sell[:-2] = False
             accepted, paid1 = match_buy(first_buy, mark, can_buy & ~ended, fee)
             released = np.where(can_sell & ~ended & (mark <= orders.ceiling), sell_order, 0.)
+            if auction is not None and intraday_match is None:
+                accepted, released = auction.apply(i, "first", mark, accepted, released, units)
+                paid1 = accepted*mark
             proceeds = released * mark
+            if intraday_match is not None:
+                accepted[:-2], released[:-2], paid1[:-2], proceeds[:-2] = session
+                if fund_match is not None:
+                    accepted[-2:], released[-2:], paid1[-2:], proceeds[-2:] = etfs
+                intraday = float((accepted-released)@mark+proceeds.sum()-paid1.sum())
             sold, bought = float(proceeds.sum()), float(paid1.sum())
             units += accepted - released
             # 到这里才收到首日卖出的回款。第二笔委托完全在本次收盘后定量。
@@ -243,6 +300,16 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
                           buy_policy(*args, mark=mark, volatility=signal.volatility, second=True))
             if target_rule is not None:
                 second_buy = target_rule.after_close(units, mark, cash, second_buy, fee)
+            if intraday_match is not None:
+                residual_sale = np.zeros_like(units)
+                if retry_sales:
+                    # 首日收盘后确定补卖量。只用原卖单、实际余额及两天共用的金额上限。
+                    room = np.divide(np.maximum(limits-notional1, 0.), mark*next_upper,
+                                     out=np.zeros_like(units), where=mark > 0.)
+                    residual_sale[:-2] = np.minimum.reduce(
+                        [np.maximum(sell_order-released, 0.), units, room])[:-2]
+                    if (residual_sale*second_buy.units > 0.).any():
+                        raise ArithmeticError("Conflicting directions")
         elif i-1 in schedule:
             relative, flags = prices[date]
             if flags is None:
@@ -262,7 +329,20 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
                 possible = possible & (relative-1 < limit)
             if hasattr(b, "restrict_auction"):
                 possible = b.restrict_auction(date, mode, possible)
+            if intraday_match is not None:
+                possible[:-2] = False
             filled, paid2 = match_buy(second_buy, price, possible & ~ended, fee)
+            if intraday_match is not None:
+                filled[:-2], retry, paid2[:-2], extra_sales = session
+                if fund_match is not None:
+                    filled[-2:], sold_funds, paid2[-2:], receipts = etfs
+                    if sold_funds.any() or receipts.any():
+                        raise ArithmeticError("Second order cannot sell funds")
+                if (retry > residual_sale[:-2]+1.e-12).any() or (retry > units[:-2]+1.e-12).any():
+                    raise ArithmeticError("Unfunded second sale")
+            elif auction is not None:
+                filled, _ = auction.apply(i, mode, price, filled, np.zeros_like(units), units)
+                paid2 = np.where(filled > 0., price, 0.)*filled
             bought = float(paid2.sum())
             reserved = second_buy.reserve
             intraday = float(filled @ mark - bought)
@@ -271,8 +351,21 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
                 buy_impact = impact.charge(paid2)
             cash = max(0., cash-bought*(1+fee)-buy_impact)
             total = notional1+paid2
+            if retry_sales:
+                sold = float(extra_sales.sum())
+                units[:-2] -= retry
+                intraday += sold-float(retry@mark[:-2])
+                total[:-2] += extra_sales
+                if impact is not None:
+                    # 将两天卖出的金额合并计冲击，避免靠拆单自动降低模拟成本。
+                    sell_impact = max(0., impact.charge(proceeds+np.r_[extra_sales, 0., 0.])-impact.charge(proceeds))
+                cash += sold*(1-fee)-sell_impact
             if (total > limits+1e-12).any() or (accepted+filled > orders.buy+1e-12).any():
                 raise ArithmeticError("Two-day order exceeded original units or participation")
+            if between is not None and hasattr(between, "settled"):
+                between.settled(i, limits, total)
+                if retry_sales and hasattr(between, "credit_sale"):
+                    between.credit_sale(i, sold*(1.-fee)-sell_impact)
             participation = np.divide(total*spec["initial_capital"], signal.adv*1000, out=np.zeros_like(total),
                                       where=signal.adv > 0)
             records.append({"signal_date": signal.date, "date": b.dates[i-1], "completion": date,
@@ -282,8 +375,13 @@ def replay(b, signals, forecasts, spec, cfg, prices, mode, initial=None, *, open
                             "first_buys": paid1.sum(), "first_sales": proceeds.sum(), "second_buys": bought,
                             "turnover": total.sum()/(2*base_nav), "max_participation": participation.max(),
                             "fills": int((notional1 > 1e-12).sum()+(paid2 > 1e-12).sum())})
+            if retry_sales:
+                records[-1].update(second_sales=sold, fills=records[-1]["fills"]+int((extra_sales > 1.e-12).sum()))
         elif extra is not None:
-            fill = daily_rule.execute(extra, i, date, mark, b.marks[i-1], ended, bands, cfg, fee)
+            if intraday_match is None:
+                fill = daily_rule.execute(extra, i, date, mark, b.marks[i-1], ended, bands, cfg, fee)
+            else:
+                intraday = float(fill.change@mark+fill.sold-fill.bought)
             units += fill.change
             bought, sold, reserved = fill.bought, fill.sold, fill.reserved
             buy_impact, sell_impact = fill.buy_impact, fill.sell_impact
@@ -309,7 +407,7 @@ def collect(ledger, market, sample, panel, cohort, forecasts, spec, cfg, prices,
     """只为核心对照留存日初持仓。将份额复制后交给事后归因，不改变撮合过程。"""
     from attribution import STYLES as ATTRIBUTED, attribute
     trace = ([] if ledger is not None and spec["strategy"] in ATTRIBUTED
-             and mode == "next_open" and spec["cost_bps"] == 15 else None)
+             and mode == "next_open" and spec["cost_bps"] == BPS else None)
     daily, trades, state = replay(panel, cohort, forecasts, spec, cfg, prices, mode, initial,
                                   opening_positions=trace)
     if trace is not None:
@@ -371,16 +469,14 @@ def study_market(root, path, market, *, core_only=False, ledger=None):
 
     fixed = {item["strategy"]: item for item in r.make_specs(cfg)}
     schedules = ("next_open",) if core_only else ("next_open", "next_close")
-    costs = (cfg["one_way_cost_bps"],) if core_only else (15, 50)
     for mode in schedules:
         for name in STYLES:
-            for fee in costs:
-                spec = dict(fixed[name], cost_bps=fee)
-                run("earlier", b, earlier, fc, spec, mode)
-                state = run("course", b, course, fc, spec, mode)
-                if market == "sh":
-                    run("carry", live, recent, future, spec, mode, state)
-                    run("cash", live, recent, future, spec, mode)
+            spec = fixed[name]
+            run("earlier", b, earlier, fc, spec, mode)
+            state = run("course", b, course, fc, spec, mode)
+            if market == "sh":
+                run("carry", live, recent, future, spec, mode, state)
+                run("cash", live, recent, future, spec, mode)
     return pd.DataFrame(metrics), pd.concat(paths, ignore_index=True), pd.concat(events, ignore_index=True)
 
 
@@ -448,7 +544,7 @@ def stress(output, data):
     save_csv(daily, output/"impact_daily.csv")
     write_json(output/"impact.json", {
         "scenarios": len(summary), "source_sha256": sha256(Path(__file__)),
-        "cost": "15 bps plus kappa times signal-day trailing volatility times square root of the "
+        "cost": f"{BPS} bps plus kappa times signal-day trailing volatility times square root of the "
                 "auction amount divided by trailing 20-session ADV. Both sides and both sessions are charged.",
         "limits": "Kappa is an uncalibrated stress assumption. It may overlap the base fee. "
                   "No recalibration to the 2026 follow-up. Fill quantities are constrained by cash."})

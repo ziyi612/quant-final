@@ -3,16 +3,18 @@
 保留三市统一账户使用的压力评分和共同仓位建议。每年按以前已到期的月度收益
 估算评分对应的收益，2019 年后不再学习。没有 ETF 或树模型。买入成交仍需真实可用
 的账户现金，实际成交后可偏离目标。估计卖不掉的份额也占用仓位预算。不能以调仓
-时的历史约束推断将来的风险一定更低。高费用压力包含延期成交与冲击，选股时只扣
-事先给定费率。分组结果使用全市场的历史评分斜率，不是未见过证券的学习实验。
+时的历史约束推断将来的风险一定更低。大额压力情景包含延期成交与冲击，选股时只扣
+固定的万分之五交易费。分组结果使用全市场的历史评分斜率，分组证券参与过历史估计。
 
 2005 至 2010 年用于早期校准，2011 至 2019 年开发，2020 至 2025 年复验。
-旧研究已看过这些市场路径。三年重开、费率和错日结果不独立，区间未作多次探索校正。
+旧研究已看过这些市场路径。三年重开、资金规模和错日结果不独立，区间未作多次探索校正。
 """
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+
+from trading_cost import COSTS
 
 import crossfit
 import net_portfolio as net
@@ -93,7 +95,7 @@ def audit(tables):
             or (orders.max_participation > np.where(orders.severe, .025, .05)+1.e-10).any()):
         raise ArithmeticError("Invalid net trading portfolio")
     groups = tables["restricted"]
-    if sorted(zip(groups.group, groups.cost_bps)) != [(g, k) for g in range(crossfit.N_GROUPS) for k in (15, 50)]:
+    if sorted(zip(groups.group, groups.cost_bps)) != [(g, k) for g in range(crossfit.N_GROUPS) for k in COSTS]:
         raise ValueError("Missing stock partitions")
     result.update(group_cases=len(groups), group_joint=int(groups.joint.sum()),
                   promote=result["promote"] and bool(groups.joint.all()),

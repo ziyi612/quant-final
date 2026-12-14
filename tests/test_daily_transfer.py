@@ -95,14 +95,16 @@ class DailyTransferTests(TestCase):
                 dt.kr, "observations", return_value=samples), patch.object(dt, "save") as save:
             dt.study(None, None)
         tables, _ = save.call_args.args
-        self.assertEqual(len(tables["accounts"]), 36)
-        self.assertEqual(len(tables["comparisons"]), 24)
-        self.assertEqual(tables["comparisons"].rule.value_counts().to_dict(), {"daily": 12, "cushion": 12})
+        self.assertEqual(len(tables["accounts"]), 24)
+        self.assertTrue(tables["accounts"].cost_bps.eq(5).all())
+        self.assertEqual(len(tables["comparisons"]), 16)
+        self.assertEqual(tables["comparisons"].rule.value_counts().to_dict(), {"daily": 8, "cushion": 8})
         self.assertTrue(tables["comparisons"].reference.eq("full").all())
         paths = tables["daily"]
+        np.testing.assert_allclose(paths.trading_cost, (paths.bought+paths.sold)*.0005, atol=1.e-12, rtol=0.)
         self.assertTrue(paths.loc[paths.rule == "full", "limit"].eq(1.).all())
         actual = paths.loc[paths.rule == "daily", "limit"].to_numpy()
-        np.testing.assert_array_equal(actual, np.tile(expected.to_numpy(), 12))
+        np.testing.assert_array_equal(actual, np.tile(expected.to_numpy(), 8))
 
     def test_cushion_uses_only_own_prior_net_asset_values(self):
         market, obs, tape = fixture()

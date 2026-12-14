@@ -32,6 +32,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from trading_cost import BPS, COSTS
+
 import history as h
 import persistence as p
 import persistence_forward as pf
@@ -64,7 +66,7 @@ def volatility(samples, weights):
 
 
 def fill_limit(samples, base, keep, buys, gross, budget, fee0=0., slope=0.):
-    """缩放 a 时，持仓范围为 [base+a*keep, base+a*(keep+buys)]，最坏费率为 fee0+a*slope。"""
+    """缩放 a 时，持仓范围为 [base+a*keep, base+a*(keep+buys)]，费用占净值的上限为 fee0+a*slope。"""
     if (base.ndim != 1 or not samples
             or any(x.ndim != 2 or x.shape[1] != len(base) or not len(x)
                    or not np.isfinite(x).all() for x in samples)
@@ -292,7 +294,7 @@ def market_study(data, market):
     bench = market_returns([(b, ss, scores, op) for b, ss, op, scores, _ in panels])
     origins = ("course", "cash") if market == "chinext" else ("history", "course", "cash")
     results, audit, ledger = [], [], []
-    for origin, arm, fee in product(origins, ARMS, h.COSTS):
+    for origin, arm, fee in product(origins, ARMS, COSTS):
         for policy in POLICIES:
             key = dict(market=market, origin=origin, arm=arm, cost_bps=fee, policy=policy)
             daily, t = pathway(panels, origin, arm, fee, policy)
@@ -327,7 +329,7 @@ def check(results, orders, daily):
     """逐账户从现金和成交记录重算，跨库不停表；再按各统计区间复核收益差和回撤。"""
     expected = {(m, origin, arm, fee, policy)
                 for m, origin, arm, fee, policy in product(p.MARKETS, ("history", "course", "cash"),
-                                                           ARMS, h.COSTS, POLICIES)
+                                                           ARMS, COSTS, POLICIES)
                 if not (m == "chinext" and origin == "history")}
     sample_keys = {(*k, label) for k in expected for label, _, _ in sections(k[1])}
     stats = results.set_index(KEYS+["sample"])
@@ -396,7 +398,7 @@ def study(data, output):
         "scope": "Historical diagnostics. All periods previously observed. No guarantee on future risk.",
         "inputs": [describe(data/name) for name in (*pf.INPUTS, "history.npz")],
         "sources": [describe(path) for path in sorted(Path(__file__).parent.glob("*.py"))]})
-    focus = results[(results.cost_bps == 15) & (results.arm == p.CANDIDATE)
+    focus = results[(results.cost_bps == BPS) & (results.arm == p.CANDIDATE)
                     & ((results["sample"] == "through_2025") |
                        ((results.origin == "course") & (results["sample"] == "course")))]
     cols = ["market", "origin", "policy", "annualized_return", "annualized_volatility",

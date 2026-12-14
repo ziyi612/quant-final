@@ -78,7 +78,7 @@ class PartialFillTests(unittest.TestCase):
             fr.Interval(0.)(SimpleNamespace(index=252), np.ones((254, 1)), z, 1., z, z, z+1)
 
     def test_blocked_sale_reduces_next_order_and_protects_cash(self):
-        fee, cash = .005, .55
+        fee, cash = .0005, .55
         signal = SimpleNamespace(index=252, date=pd.Timestamp("2019-01-31"))
         history, qty, target = np.ones((253, 2)), np.array([0., .45]), np.array([.6, 0.])
         rule = fr.Interval(fee)
@@ -95,7 +95,7 @@ class PartialFillTests(unittest.TestCase):
 
     def test_mandatory_floor_does_not_create_buy_power(self):
         signal = SimpleNamespace(index=252, date=pd.Timestamp("2019-01-31"))
-        rule = fr.Interval(.0015)
+        rule = fr.Interval(.0005)
         result = rule(signal, np.ones((253, 2)), np.array([.9, 0.]), .1,
                       np.array([0., .4]), np.array([.11, .6]), np.full(2, 1.1))
         np.testing.assert_allclose(result, [.8, 0.])

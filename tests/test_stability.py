@@ -91,9 +91,9 @@ class StudyTest(TestCase):
     def test_six_combinations_and_budget_floor(self):
         self.assertEqual(len(set(s.ARMS)), 6)
         for arm in s.ARMS:
-            spec, policy = s.settings(arm, 50)
+            spec, policy = s.settings(arm, 5)
             self.assertEqual(policy, "original")
-            self.assertEqual(spec["cost_bps"], 50)
+            self.assertEqual(spec["cost_bps"], 5)
             self.assertEqual(spec["initial_capital"], 100_000_000)
             spec["confirmed_exposure"] = {0: .5}
             signal = SimpleNamespace(index=0, eligible=np.ones(100, bool), volatility=np.ones(100))
@@ -106,7 +106,7 @@ class StudyTest(TestCase):
                 spec["confirmed_exposure"] = {0: .49}
                 s.r.allocation(signal, np.zeros(100, bool), spec, s.r.DEFAULT_CONFIG, None, fs)
         with self.assertRaises(ValueError):
-            s.settings(("peer", "unknown"), 15)
+            s.settings(("peer", "unknown"), 5)
 
     def test_split_is_stable_when_universe_changes(self):
         codes = np.array(["000001.SZ", "600001.SH", "300003.SZ", "600009.SH"])
@@ -125,10 +125,10 @@ class StudyTest(TestCase):
         dates = pd.date_range("2018-01-01", periods=96, freq="MS")
         rows = [dict(date=d, sample="course", days=20, cost_bps=fee, market=market, score=score,
                      exposure=exposure, net_return=.02 if (score, exposure) == s.PRIMARY else .01)
-                for market in s.p.MARKETS for score, exposure in s.ARMS for fee in s.h.COSTS for d in dates]
+                for market in s.p.MARKETS for score, exposure in s.ARMS for fee in s.COSTS for d in dates]
         data = pd.DataFrame(rows)
         result = s.intervals(data)
-        self.assertEqual(len(result), 90)
+        self.assertEqual(len(result), 45)
         x = result[(result.score == "tilt") & (result.exposure == "dual")]
         np.testing.assert_allclose(x.annual_log_gap, 252*np.log(1.02/1.01)/20)
         np.testing.assert_allclose(x.joint_low, x.joint_high, atol=1e-12)

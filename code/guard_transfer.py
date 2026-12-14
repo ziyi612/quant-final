@@ -22,6 +22,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from trading_cost import BPS
+
 import guarded
 import joint
 import rotation_transfer as kr
@@ -101,7 +103,7 @@ def study(folder, output, fetch=False):
     results, audit, ledger = [], [], []
     for board_id, board in enumerate(kr.VENUES, start=1):
         samples = kr.observations(market, board_id, start="2008-01-01", months=84)
-        for fee, condition in ((15, "loss"), (50, "loss"), (15, "carry"), (15, "upside")):
+        for fee, condition in ((BPS, "loss"), (BPS, "carry"), (BPS, "upside")):
             for protect in (False, True):
                 control = Rebalance(fee, protect)
                 d = kr.account(market, samples, "rotation", fee, condition, band=.15, controller=control)

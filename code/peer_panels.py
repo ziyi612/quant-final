@@ -16,6 +16,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from trading_cost import COSTS
+
 import extra_global
 import global_check
 import links
@@ -137,10 +139,10 @@ def baskets(frame):
 
 
 def checks(basket):
-    """两边各按目标全额预留费用。全部涨跌幅均为月度均值，尾部取最差 5% 月份。"""
+    """按目标仓位预留买卖各万分之五的费用。全部涨跌幅均为月度均值，尾部取最差 5% 月份。"""
     rows = []
     for market, group in basket.groupby("market"):
-        for fee in (15, 50):
+        for fee in COSTS:
             for arm, part in group.groupby("rule"):
                 rate = 2*fee/10000
                 rows.append(dict(market=market, cost_bps=fee, rule=arm, months=len(part), mean_ic=part.ic.mean(),

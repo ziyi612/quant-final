@@ -81,7 +81,7 @@ class SignalTests(TestCase):
         s = SimpleNamespace(index=0, eligible=np.ones(100, bool), volatility=np.ones(100))
         scores = {0: SimpleNamespace(scores={"tilt": np.arange(100.)})}
         for rule in z.RULES:
-            spec, policy = z.settings(rule, 15)
+            spec, policy = z.settings(rule, 5)
             self.assertEqual(policy, "original")
             spec.update(confirmed_exposure={0: .25})
             args = (s, np.zeros(100, bool), spec, z.r.DEFAULT_CONFIG, None, scores)
@@ -127,7 +127,7 @@ class EvaluationTests(TestCase):
 
     def test_matched_omissions_drop_two_months_or_one_year(self):
         dates = pd.date_range("2018-01-01", periods=96, freq="MS")
-        q = pd.DataFrame(dict(date=dates, sample="course", days=20, cost_bps=15, market="sh",
+        q = pd.DataFrame(dict(date=dates, sample="course", days=20, cost_bps=5, market="sh",
                               exposure="dual", net_return=.01))
         alt = q.assign(exposure="confirmed")
         alt.loc[alt.date.isin(pd.to_datetime(["2022-04-01", "2024-01-01"])), "net_return"] = .15
@@ -142,7 +142,7 @@ class EvaluationTests(TestCase):
     def test_joint_wins_require_the_same_start_year(self):
         cases, rows = [], []
         for y in range(2018, 2024):
-            key = dict(market="sh", cost_bps=15, start_year=y, sample="launch")
+            key = dict(market="sh", cost_bps=5, start_year=y, sample="launch")
             cases.append(dict(key, net_change=(-1)**y, drawdown_change=(-1)**(y+1), tail_change=-.1,
                               matched_change=.1, turnover_change=-.1, cost_rate_change=-.1))
             rows.extend(dict(key, exposure=arm, sharpe_rf0=i) for i, arm in enumerate(z.RULES))
@@ -168,7 +168,7 @@ class CashLimitTests(TestCase):
         for _ in range(100):
             x = rng.uniform(.01, .1, size=8)
             marks = rng.uniform(.7, 1., size=8)
-            cash, target, fee = .6, rng.uniform(.25, 1.), .005
+            cash, target, fee = .6, rng.uniform(.25, 1.), .0005
             value = x @ marks
             room = available_for_buys(x, marks, cash, target)
             buy = reserve_buy(np.ones(8), 1.2*marks, room, np.ones(8), fee)

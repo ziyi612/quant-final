@@ -10,7 +10,7 @@
 
 对照为原近邻组合。defensive 只减仓、recovery 只回补、unbounded 同时使用两种信号
 但取消 6 次回补幅度限制。开发时检验过价格、季报、持有成本、13 种仓位调整和 14 种组合，
-2018–2025 三个市场及两档费率、成交压力都用于研究。早期历史、错日也用于过往其他模型。
+2018–2025 三个市场及成交压力都用于研究。早期历史、错日也用于过往其他模型。
 报告三年重叠起点、逐年剔除和连续月块抽样。joint_wins 沿用三指标口径，
 four_wins 同时要求收益及夏普提高，回撤和最差 5% 日均损失不恶化。不能解读为独立试验。
 """
@@ -21,6 +21,8 @@ from itertools import product
 
 import numpy as np
 import pandas as pd
+
+from trading_cost import COSTS
 
 import inventory
 import intramonth
@@ -40,14 +42,14 @@ def cases(group):
     market = group.split("_")[0] if group != "archive" else "chinext"
     if group.endswith("_tenth"):
         from tenth import FIRST, LAST
-        for fee in ps.h.COSTS:
+        for fee in COSTS:
             yield market, "tenth", FIRST, LAST, fee
     else:
         for sample, start, end, fee in neighbors.samples(market):
             if (group == "archive") == (sample == "archive"):
                 yield market, sample, start, end, fee
         if group != "archive":
-            for fee in ps.h.COSTS:
+            for fee in COSTS:
                 yield market, "until_2024", "2018-01-01", "2024-12-31", fee
 
 
@@ -127,7 +129,7 @@ def decide(tables):
     tables["launches"] = launches
     total = launches[launches.phase.eq("all")]
     checks = {name: bool(x.joint.all()) for name, x in trial.groupby("sample") if name != "launch"}
-    checks["windows"] = bool(len(total) == 2 and total.four_wins.ge(22).all() and total.matched_median.gt(0).all())
+    checks["windows"] = bool(len(total) == len(COSTS) and set(total.cost_bps) == set(COSTS) and total.four_wins.ge(22).all() and total.matched_median.gt(0).all())
     return dict(accepted=all(checks.values()), criteria=checks)
 
 
@@ -143,7 +145,7 @@ def study(data, output):
     ps.r.write_json(output/"validation.json", dict(
         checks=checks, candidate=TRIAL, reference=REF, cutoff=str(ps.CUTOFF.date()),
         inputs=[describe(data/(f+".npz")) for f in files], rows={k: len(v) for k, v in tables.items()},
-        development="2018-2025 all three markets, both costs and stress. Repeated use of historical returns.",
+        development="2018-2025 all three markets, ordinary and stress tests at 5 bps per fill. Repeated use of historical returns.",
         limitations="Ownership is inferred, not observed. Overlapping windows share returns. "
                     "Historical volumes and adjusted prices may be revised. No live fill guarantees."))
     c = tables["comparisons"]

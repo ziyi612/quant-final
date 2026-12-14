@@ -17,7 +17,7 @@ orders.csv 为两次实际成交的月账。signals.csv 为两组股票的月末
 历史、课程期、年初重开和延续建仓的日历见 generalization.py，2026 年仅比较累计收益。
 positive_month_share 只统计完整月份，2026 年 6 月初的两个交易日仍计入收益和费用。
 launches.csv 汇总三年建仓窗口，同市场同余数组内不重叠。intervals.csv 同步抽取连续月块，
-区间覆盖本表内三市场、两费率、五种改变的年化对数收益差，不涵盖此前探索过的其他策略。
+区间覆盖本表内三个市场在固定费率下的五种改变的年化对数收益差，不涵盖此前探索过的其他策略。
 stress.csv 在 2018 至 2025 年分别重算按代码哈希拆分的两个股票池和资金规模、冲击情景。
 两半均独立重算排名、广度与持仓，沿用一亿元本金和一百只的目标。冲击系数为假设值。
 
@@ -34,8 +34,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from trading_cost import BPS, COSTS
+
 import generalization as g
-import history as h
 import persistence as p
 import persistence_forward as pf
 import research as r
@@ -144,14 +145,14 @@ def account(d, t, short, *, cfg=None):
 
 
 def intervals(orders):
-    """所有股票池、费率和备选方案共用同一批月份。"""
+    """所有股票池和备选方案共用同一批月份。"""
     sample = orders.loc[orders["sample"] == "course"]
     days = sample.groupby("date").days
     if len(days) != 96 or not days.nunique().eq(1).all():
         raise ValueError("Need 96 common monthly periods")
     grid = sample.pivot(index="date", columns=["market", "cost_bps", "score", "exposure"], values="net_return")
     keys, effects = [], []
-    for market, fee in product(p.MARKETS, h.COSTS):
+    for market, fee in product(p.MARKETS, COSTS):
         for arm in ARMS[1:]:
             keys.append(dict(market=market, cost_bps=fee, score=arm[0], exposure=arm[1]))
             effects.append(np.log1p(grid[market, fee, *arm])-np.log1p(grid[market, fee, *BASE]))
@@ -203,7 +204,7 @@ def compare(key, records):
 def market_study(panels, stats, market):
     overview, accounts, orders = [], [], []
     maps = {arm: budgets(stats, arm) for arm in ARMS}
-    for (label, start, end), fee in product(g.schedules(market), h.COSTS):
+    for (label, start, end), fee in product(g.schedules(market), COSTS):
         periods = ((label, start, end),)
         if label == "course":
             periods = (("course", *p.PERIODS["course"]), ("carry", pf.START, END))
@@ -232,7 +233,7 @@ def split_codes(codes):
 
 
 def stress(panels, stats, market):
-    """单独跑课程期。拆分股票池与改变冲击费率是两组不同实验。"""
+    """单独跑课程期。拆分股票池与改变市场冲击系数是两组不同实验。"""
     b, source, full, prices = panels[-1]
     start, end = p.PERIODS["course"]
     ss = [s for s in source if pd.Timestamp(start) <= b.dates[s.execute_index] <= pd.Timestamp(end)]
@@ -337,12 +338,12 @@ def study(data, output):
     r.write_json(manifest, {
         "passed": True, "baseline": BASE, "primary": PRIMARY, "defensive": DEFENSIVE,
         "account_segments": len(accounts), "rebalances": len(orders), "stress_accounts": len(stressed),
-        "launch_windows": int(summary.loc[(summary.phase == "all") & (summary.cost_bps == 15), "windows"].sum()),
+        "launch_windows": int(summary.loc[(summary.phase == "all") & (summary.cost_bps == BPS), "windows"].sum()),
         "scope": "Exploratory historical results. Shared calendar, overlapping launches and prior model selection.",
-        "capital_rmb": r.DEFAULT_CONFIG["initial_capital_rmb"], "fees_bps_per_side": h.COSTS,
+        "capital_rmb": r.DEFAULT_CONFIG["initial_capital_rmb"], "fees_bps_per_side": COSTS,
         "inputs": [describe(data/name) for name in (*pf.INPUTS, "history.npz")],
         "sources": [describe(path) for path in [code.parent/"run.py", *sorted(code.glob("*.py"))]]})
-    active = overview[(overview.cost_bps == 15) & (overview["sample"] != "launch")]
+    active = overview[(overview.cost_bps == BPS) & (overview["sample"] != "launch")]
     fields = ["market", "sample", "measure", "baseline", "primary", "defensive", "drawdown_change", "turnover_change"]
     print(active[fields].round(4).to_string(index=False))
     print(f"After trading costs, before product fees. See {(output/'overview.csv').resolve()}")

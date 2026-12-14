@@ -195,17 +195,16 @@ def main():
            "截距代表横截面共同收益，不是风险调整alpha。残差吸收未建模风险和执行差异；各期闭合不等于模型解释力强。")
 
     fig, axes = plt.subplots(1, 2, figsize=(9.2, 4.4))
-    bps = sorted({bps_main, *params["cost_scenarios_bps"]})
-    for key in ["research_iv_capacity", "peer_breadth"]:
-        rows = [full.loc[key if b == bps_main else f"{key}_cost{b}bp"] for b in bps]
-        axes[0].plot(bps, [r.annualized_return for r in rows], marker="o", color=COLORS[key], label=NAMES[key])
-        axes[1].plot(bps, [r.sharpe_rf0 for r in rows], marker="o", color=COLORS[key])
-    axes[0].set(title="年化收益", ylabel="年化收益"); pct(axes[0], decimals=1)
-    axes[1].set(title="夏普比率", ylabel="无风险利率假设为0")
-    for ax in axes: ax.set_xlabel("每边综合成本，bp"); ax.set_xticks(bps); ax.grid(alpha=.15)
-    axes[0].legend()
-    finish(fig, a.output, "09_cost_sensitivity", registry, "成本情景检验", ["performance_metrics.csv"],
-           "固定综合费用情景，费率为假设值。")
+    for key, ax in zip(("research_iv_capacity", "peer_breadth"), axes):
+        d = daily.loc[daily.strategy.eq(key)]
+        paid = d.groupby(d.date.dt.year).transaction_cost_nav_units.sum()
+        ax.bar(paid.index, paid, color=COLORS[key])
+        ax.set(title=NAMES[key], xlabel="交易年份", ylabel="交易费用占初始本金比例")
+        ax.set_xticks(paid.index, paid.index, rotation=30)
+        pct(ax, decimals=2)
+        ax.grid(axis="y", alpha=.15)
+    finish(fig, a.output, "09_trading_costs", registry, "按年汇总实际成交费用", ["daily_portfolios.csv"],
+           f"按每笔实际买卖金额的 {bps_main} 个基点扣费，费用按初始本金归一化。")
 
     selected = {"baseline": "基准", "research_iv_capacity": "限额对照", "peer": "市值分组",
                 "peer_breadth": "广度控仓", "seven_adaptive": "动态调权", "anchor": "残差增强"}

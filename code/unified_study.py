@@ -9,16 +9,19 @@ pooled 使用三市原始分数及平均建议，size 使用新分数及平均�
 
 2018 年及以后的常规回测两边同样计入闲款逆回购，并另给出不计息的净值。
 更早的年份及第四日试验统一不计息。第四日每月一次，取消双方月中交易。
-常规单边 15 和 50 个基点，一亿元。压力组单边 50 个基点，三亿元，参与率
+每笔成交固定 5 个基点。常规账户一亿元。压力组三亿元，参与率
 从 5% 降至 2.5%，补单改为收盘成交并叠加平方根冲击。包含原有日线近似和
-允许零股等假设。结果不含产品管理费。重叠的年份、费率和时点均不是独立样本。
+允许零股等假设。结果不含产品管理费。重叠的年份和时点均不是独立样本。
 """
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 
 import numpy as np
 import pandas as pd
+
+from trading_cost import BPS, COSTS
 
 import fourth
 import inventory
@@ -150,9 +153,9 @@ def evaluate(entries, sample, rates):
         mean = u.consensus(pooled, states, cautious=False)
         cautious = u.consensus(pooled, states, cautious=True)
         schedule = rates if start >= "2018" else None
-        cases = [(15, False), (50, False)]
+        cases = [(BPS, False)]
         if label not in ("fourth", "launch"):
-            cases.append((50, True))
+            cases.append((BPS, True))
         for fee, severe in cases:
             capital = 300_000_000 if severe else 100_000_000
             key = dict(sample=label, start=start, end=end, cost_bps=fee, severe=severe,
@@ -235,15 +238,16 @@ def validation(tables):
             rules = ["unified"]
             if label not in ("launch", "early"):
                 rules.extend(["pooled", "size", "matched"])
-            fees = [(15, False), (50, False)]
+            fees = [(BPS, False)]
             if label not in ("launch", "fourth"):
-                fees.append((50, True))
+                fees.append((BPS, True))
             expected.update((label, start, end, fee, stress, rule) for fee, stress in fees for rule in rules)
     if len(rows) != len(expected) or set(rows[cols].itertuples(index=False, name=None)) != expected:
         raise ValueError("Incomplete study")
     scale = tables["scale_check"]
-    if (len(scale) != 9 or not scale.groupby(["cost_bps", "severe"]).scenario.apply(
-            lambda s: set(s) == {"fresh", "resized", "carried"}).all()):
+    scale_keys = set(product(COSTS, (False, True), ("fresh", "resized", "carried")))
+    actual = scale[["cost_bps", "severe", "scenario"]].itertuples(index=False, name=None)
+    if len(scale) != len(scale_keys) or set(actual) != scale_keys:
         raise ValueError("Missing scale diagnostic")
     primary = rows[rows.rule == "unified"]
     years = primary[primary["sample"] == "review"]
@@ -268,7 +272,7 @@ def validation(tables):
         limits=[
             "三市共用方案在两个开发期比较过17种组合。另试过监督学习、风险约束、权重优化。",
             "历史价格曾在旧研究中使用。第四日新截面与其他时点共享价格路径，只检验时点敏感性。",
-            "不同费率、三年窗口与分段结果存在重叠。行情、公告和复权数据可能有事后修订。"])
+            "不同规模、三年窗口与分段结果存在重叠。行情、公告和复权数据可能有事后修订。"])
 
 
 def study(data, output):

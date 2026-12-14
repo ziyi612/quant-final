@@ -4,6 +4,10 @@ python code/fourth.py bars.sqlite financial.sqlite raw_dir pe_ttm_sh.csv data
 2016 年 2 月至 2021 年 12 月共 71 个按月信号，第五日收盘首次撮合，第六日开盘补买。
 另加 --variant eighth 时每月第 8 个交易日取信号，截止 2025 年 12 月，第 9、10 个交易日成交。
 另加 --variant late 时每月 15 日后第 3 个交易日取信号，截止 2025 年 12 月，后两天成交。
+另加 --variant sixth 时每月第 6 个交易日取信号，复用 regular 的每日状态和额度。
+另加 --variant jitter 以年月的 SHA256 选择第 2、3、5、7、9、10 个交易日之一，
+不按后续表现或当月收益改选日期。它与其他调仓日仍然共享价格和发行人。
+两个新日历只保留所需的振幅、放量反应和收盘位置三个量价指标的秩。
 原 71 个信号日与月末、月中、月初或月末倒数第四日的历史安排均错开。8 个月的成交日
 与其观察或成交日有重叠。股票和每日估值路径复用旧样本，
 不能用来证明独立新市场或新时间段的表现。原始公告与复权数据的事后修订风险仍在。
@@ -13,6 +17,7 @@ python code/fourth.py bars.sqlite financial.sqlite raw_dir pe_ttm_sh.csv data
 from __future__ import annotations
 
 import argparse
+import hashlib
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -36,13 +41,18 @@ from transfer import extract_arrays, from_arrays
 FILE = "fourth.npz"
 FIRST, LAST = "2016-02-01", "2021-12-31"
 CALENDARS = {"fourth": (LAST, 71, 0, 3), "eighth": ("2025-12-31", 119, 0, 7),
-             "late": ("2025-12-31", 119, 15, 2)}
+             "late": ("2025-12-31", 119, 15, 2), "sixth": ("2025-12-31", 119, 0, 5),
+             "jitter": ("2025-12-31", 119, 0, None)}
 SOURCES = {"sh": "market.npz", "sz": "transfer.npz", "chinext": "chinext.npz"}
 
 
 def months(days, *, variant="fourth"):
     last, count, skip, offset = CALENDARS[variant]
     starts = pd.date_range(FIRST, last, freq="MS")
+    if variant == "jitter":
+        choices = np.array([2, 3, 5, 7, 9, 10])
+        month_hashes = [hashlib.sha256(d.strftime("%Y-%m").encode("ascii")).digest() for d in starts]
+        offset = choices[[int.from_bytes(h, "big") % len(choices) for h in month_hashes]]-1
     indices = days.searchsorted(starts+pd.Timedelta(days=skip))+offset
     if (days.has_duplicates or not days.is_monotonic_increasing or len(indices) != count
             or indices[0] < 252 or indices[-1]+2 >= len(days) or days[-1] != pd.Timestamp(last)
@@ -166,6 +176,27 @@ def pack(bars, financial, raw, pe, data, destination, *, variant="fourth"):
         x = extract(bars, financial, raw, pe, data, market, variant=variant)
         add_profiles(bars, data, market, x, variant=variant)
         result.update({market+"_"+k: v for k, v in x.items()})
+    if variant in ("sixth", "jitter"):
+        import resilience_inputs as ri
+        import unified
+
+        # 原板块函数先各自构造当天合格池，合并后才能计算跨市场秩。
+        panels = []
+        for market in SOURCES:
+            prefix = market+"_"
+            x = {k[len(prefix):]: v for k, v in result.items() if k.startswith(prefix)}
+            b, ss, px = _build(data, market, x, variant=variant)
+            fs, _ = ps.signals(b, ss, x["pressure"])
+            panels.append((b, ss, [], fs, px))
+        panel, _ = unified.merge(panels)
+        b = panel[0]
+        raw = ri.extract(bars, b.dates, b.codes)
+        z = ri.signals(raw, b.dates, b.codes, panel)
+        result.update({variant+"_days": z["days"], variant+"_codes": z["codes"],
+                       variant+"_flow": z["values"][:, [0, 2, 3]]})
+        if variant == "jitter":
+            import cost_basis
+            result["jitter_values"] = cost_basis.signals(raw, b.dates, b.codes, panel)["values"]
     np.savez_compressed(destination, **result)
 
 

@@ -14,7 +14,7 @@ accounts.csv 列示六组结果。history 从 2005 年 2 月起连续到 2025 �
 2016 年 2 月到 2017 年底，course 从 2018 年到 2025 年。carry 延续 course 的资金和
 持仓，cash 在 2026 年重开。两者均截至 6 月 2 日。收益已扣交易费，after_product_fees
 另扣管理和托管费，不模拟额外市场冲击。orders.csv 是实际交易记录，含调仓月的净收益。
-launches.csv 分股票池和费率汇总三年建仓窗口。沪市与深市主板样本自 2006 年、创业板自
+launches.csv 分股票池汇总三年建仓窗口。沪市与深市主板样本自 2006 年、创业板自
 2017 年起逐年以一亿元现金建仓，最后一组为 2023 年。每次均重新运行完整交易逻辑。
 相邻窗口共享两年，不能视为独立试验。phase 按起始年除以三的余数分组，同组窗口不重叠。
 回撤以负值表示，drawdown_change 大于零表示回撤变浅。turnover_change 大于零表示换手增加。
@@ -23,6 +23,8 @@ from __future__ import annotations
 
 from itertools import product
 from pathlib import Path
+
+from trading_cost import BPS
 
 import numpy as np
 import pandas as pd
@@ -290,14 +292,14 @@ def study(data, output):
         "passed": True, "scores": SCORES, "exposures": EXPOSURES, "comparisons": len(overview),
         "account_segments": len(accounts), "rebalances": len(orders),
         "accounts": int(accounts["sample"].ne("carry").sum()),
-        "launch_windows": len(overview[overview["sample"].eq("launch") & overview.cost_bps.eq(15)]),
+        "launch_windows": len(overview[overview["sample"].eq("launch") & overview.cost_bps.eq(BPS)]),
         "scope": "Previously observed time periods. Overlapping 36-month launches, no independent win rate.",
         "capital_rmb": r.DEFAULT_CONFIG["initial_capital_rmb"], "costs_bps_per_side": h.COSTS,
         "inputs": [describe(data/name) for name in (*pf.INPUTS, "history.npz")],
         "sources": [describe(path) for path in [code.parent/"run.py", *sorted(code.glob("*.py"))]]})
-    focus = overview[(overview.cost_bps == 15) & (overview["sample"] != "launch")]
+    focus = overview[(overview.cost_bps == BPS) & (overview["sample"] != "launch")]
     cols = ["market", "sample", "measure", "four_factor", "original", "confirmed", "vs_original",
             "confirmed_drawdown"]
-    print("15 bp per side. Returns after trading costs, before product fees.")
+    print(f"{BPS} bp per side. Returns after trading costs, before product fees.")
     print(focus[cols].round(4).to_string(index=False))
     print(f"See {(output/'overview.csv').resolve()} and launches.csv for the 36-month comparisons.")

@@ -7,10 +7,92 @@
 # ///
 """沪深多因子回测。安装上列依赖后在项目根目录运行 python run.py，无需联网获取行情。
 
+交易费率统一为万分之五。买卖各按实际成交金额收取，未成交不收费。十万元买入再以
+十万元卖出共扣一百元。冲击、报价和参与率另作成交压力检验，不改变费率。
+回购按出借本金收一次，期权按实际权利金或行权收入计。产品费单列。
+
+常用入口。默认运行课程实验，--guarded 是当前研究参照，--minute 与 --depth 用独立账户检验成交和退出能力。
+其余研究不改动默认参数，未通过对照的结果不自动升为当前策略。
+
+python code/vintage_study.py      补全股票历史并复验估值来源对策略的影响，见 results_vintage
+python code/carry_study.py --primary    一亿元示例，按 1% 容量检查股票与基金，见 results_carry_primary
+python run.py --carry             不重置持仓，用两段分时行情连续回放 2020 至 2025 年，见 results_carry
+python code/fund_follow.py        后续 227 日小时和十五分钟基金交易对照，见 results_fund_follow
+python run.py --risk-transfer     用美股两只指数基金检验风险信号，见 results_risk_transfer
+python run.py --risk-action       在分时成交约束下检验风险预报、黄金、清仓和成本，见 results_risk_action
+python run.py --risk-forecast     在次日收盘之后核对未来五日的下行风险，见 results_risk_forecast
+python code/risk_path.py EARLY RECENT     从原档复核盘中统计量与共同涨跌
+python run.py --horizon           复验评分分解与三段持仓价值，见 results_horizon
+python run.py --flow              按证券分组和剔除年份检验盘中量价的增量预测，见 results_flow
+python run.py --past              在 2016–2019、2020–2021 年复算同一套退出上限，见 results_past
+python run.py --depth             以连续成交量控制建仓上限，逐日检验卖不掉的持仓，见 results_depth
+python run.py --minute            从一分钟与逐笔重建连续成交，复算四种执行方式，见 results_minute
+python code/funding_review.py     复核 --funded 的利息集中度及期权降回撤的上界
+python run.py --funded            复原原交易并比较新增现金利息和以其支付的保护，见 results_funded
+python code/order_review.py --minute     复核分时期限的分年结果和同时区间
+python code/order_review.py --depth      复核退出能力和收益
+python code/depth_review.py       合并 --past 和 --depth，在相同市场压力下比较并核对同时区间
+python code/cash_protection.py --intraday results_depth --holdings depth
+python code/cash_protection.py --intraday results_minute --output results_minute_funded
+
+以下两项保留旧五分钟输入以核对数据修正的影响。分时覆盖和成交量问题见 minute_study。
+python run.py --order-window      对比两日执行、补卖、五日执行及只用补卖款补买，见 results_order_window
+python code/order_review.py       读取上一项结果，逐年剔除并在同一批半年区间上重抽样
+python code/cash_protection.py --intraday    在 --order-window 的两日账户上重算现金和保护
+python run.py --practical         按分时成交限制复算，见 results_bars/accounts.csv 与 differences.csv
 python run.py --core-only         只复算沪深核心对照，输出 results_core/study_overview.csv
+python run.py --guarded           复验目前保留的策略，见 results_guarded/validation.json
+python code/risk_watch.py         根据实际成交，将每日仓位与两套历史风险限额比较
+python code/risk_response.py      对参照组重算同日风险并复验三种实际减仓方式
+python code/risk_response.py --selection    用相同的交易和风控方式复验分层选股
+python code/stock_forward.py      复验原 97 个交易日，月末股票账户
+python code/snapshot_forward.py   延续原股票账户，单列后续 81 日
+python code/mixed_forward.py      复验股票、两只 ETF 和逆回购，单列此前 97 日及后续 81 日
+python code/mixed_forward.py --check-timing    扰动后段输入并核对前段所有账户和委托
+python code/selection_forward.py --check-timing    追加复验分层换股、共用损失限额和逐日减仓
+python code/extension_study.py --check-timing    复验 2026 年 227 日，单列新增 49 日收益和回撤归因
+python code/capital_floor.py      检验按可承受账户损失限仓的实际效果与连续空仓时间
+python code/elastic.py            分开检查候补名额对实际持仓、库存和组合损益的影响
+python code/clearance.py          逐日核对持有的股票在随后五天内能否按实际成交量变现
+python code/exit_budget.py        按一天和五天的可卖量约束建仓，复验结算后的退出能力
+python code/execution_study.py    复验实际日成交量限制、整手和跨日未完成订单
+python code/window_study.py       复验全天、相同有效报价的全天和末五分钟三种容量下的独立账户
+python code/bar_study.py          比较尾盘一次执行与盘中逐段执行，买入按段内最高、卖出按最低价计
+python code/paced.py              单独复核分时按进度下单、第二天在同一额度内补卖及二者合用的结果
+python code/bar_average.py        用分时成交量加权均价和不利取整，分别复算上述四种执行方式
+python code/closing_print.py      比较收盘前五分钟与最后一分钟成交量限制对持仓的影响
+python code/auction_study.py      从相同的 178 日账户接续，按当次开盘或收盘竞价的逐笔成交量再检验
+python code/tick_session.py       扣除两次竞价及盘后交易，仅用逐笔记录再检验盘中执行
+python code/standing_ticks.py     同一起点核实十五个交易日内的补卖与补买，见 results_standing
+python code/volume_check.py CACHE 核查历史分时合计与日线成交量，另加 --ticks 可核查十五天逐笔，需 pyarrow
+python code/tranches.py           对比总本金等分错峰成交和相同选股只数、各自全额出资的单日历账户
+python code/tail_pressure.py --watch    复验共同下跌预警并与 risk_watch 逐日比较，去掉 --watch 可独立运行
+python code/income_cover.py       需已有 risk_response、extension_study、tail_pressure 三项结果
+python code/option_cover.py       复验单独预留现金买入看跌期权的保护成本
+python code/bridge_hedge.py       复验难卖库存超限时预留现金做短期股指保护的资金占用和模拟损益
+python code/hedge_bound.py        读取上项结果，计算完全预知行情及免交易费时仍无法突破的界限
+
+以下十个选项分别与 --guarded 同期比较。各自的 validation.json 记录是否达到升级要求。
+python run.py --marginal          按实际旧仓和可成交额度比较名额的净收益，见 results_marginal/validation.json
+python run.py --elastic           按当前净值和可卖量承接原名单的资金缺口，见 results_elastic/validation.json
+python run.py --swaps             保持买入金额与计划换手，在同层新买单内择优，见 results_swaps/validation.json
+python run.py --losses            用原策略同日批准的损失曲线约束分层选股，见 results_losses/validation.json
+python run.py --expiry            复验交割信号与月内减仓，见 results_expiry/validation.json
+python run.py --invariant         复验四类行情的稳健预测，见 results_invariant/validation.json
+python run.py --earnings          复验经营变化与跨日卖单，见 results_earnings/validation.json
+python run.py --reallocate        复算季报信号、组合尾部风险与成交保护，见 results_reallocate/validation.json
+python run.py --matched           复验同板块、市值和波动分层选股，见 results_matched/validation.json
+python run.py --diversified       复验市值组合限额、每日仓位与压力减仓，见 results_diversified/validation.json
+python code/family_review.py --candidates    读取上述十个结果目录，对 120 组收益差同时估计区间
+python code/blend_bound.py        用十个候选、原策略和现金的实际净值估算事后固定组合能达到的上界
+python code/drawdown_order.py     读取十个结果及 risk_response 两组结果，复验回撤是否依赖行情顺序
+
+以下为其他复验。额外的外部存档只在指定 --fetch 时下载，CACHE 是本地目录。
+python code/floor_transfer.py CACHE OUTPUT --fetch        韩国账户回撤保护复验，另需 pyarrow
+python code/diversified_transfer.py CACHE OUTPUT --fetch  韩国历史仓位迁移，另需 pyarrow
+python code/matched_transfer.py CACHE OUTPUT --fetch      韩国历史分层选股迁移，另需 pyarrow
 python run.py --cushion           按季度高点和市场广度调整风险，见 results_cushion/validation.json
 python run.py --balanced          复验市值分组和每日广度触发，见 results_balanced/validation.json
-python run.py --guarded           复验成交偏离的事前防护，见 results_guarded/validation.json
 python run.py --joint             复验股票与黄金、国债共用风险预算，见 results_joint/validation.json
 python run.py --net               复验股票交易成本、持仓和组合风险的联合约束，见 results_net/validation.json
 python run.py --crossfit          复验按证券与年份隔离的学习排序，见 results_crossfit/validation.json
@@ -80,7 +162,7 @@ timing_diagnostic.csv 固定选股组合，在首个成交日收盘后比较广�
 followup_comparison.csv 是深市后续检验。as_observed 保留当时有报价的股票，exclude_short_histories
 排除 19 只历史不足的股票。为避免把集中缺报价当成退市，深市检验在 2026 年 6 月 2 日截止。
 impact_comparison.csv 按第八讲的平方根冲击模型，分别模拟 5,000 万、1 亿和 3 亿元初始资金。
-在每边 15 个基点基础上另加冲击成本。κ 取 0、0.5、1 作为压力假设，未用实盘成交估计。
+在每笔 5 个基点基础上另加冲击成本。κ 取 0、0.5、1 作为压力假设，未用实盘成交估计。
 history_comparison.csv 沿用同一规则和初始资金。archive 从 2005 年 2 月到 2014 年底，早于
 原始数据。bridge 从 2015 年 1 月至 2016 年 1 月，部分日期与原预热期重叠，持仓连续，只列
 累计回报。两地各自用同市场同成本的四因子策略作对照，上证综指仅用于说明同期市场表现。
@@ -150,10 +232,32 @@ def main() -> None:
     parser.add_argument("--data-dir", type=Path, help="含 market.npz 或原始课程宽表的目录")
     parser.add_argument("--benchmark-path", type=Path, help="可选的沪深 300 收盘价文件")
     parser.add_argument("--output-dir", type=Path, help="本地计算结果的保存目录")
+    parser.add_argument("--practical", action="store_true", help="用离线五分钟报价对比分段执行和尾盘执行，逐日核对账户损益")
+    parser.add_argument("--carry", action="store_true", help="跨越分时数据分界，保持同一账户并复验六年风险与成交")
+    parser.add_argument("--risk-transfer", action="store_true", help="将冻结的风险预报直接用于 IWM 和 SPY")
+    parser.add_argument("--risk-action", action="store_true", help="对照日线与盘中风险预报的实际减仓效果")
+    parser.add_argument("--risk-forecast", action="store_true", help="用盘中共同波动预测可交易的五日风险")
+    parser.add_argument("--horizon", action="store_true", help="分开估计市值与板块、成交额与波动率、其他选股的持有价值")
+    parser.add_argument("--flow", action="store_true", help="检验盘中量价剔除原评分和风格后的收益差")
+    parser.add_argument("--past", action="store_true", help="用早期独立来源的分时行情核对同样的六套规则")
+    parser.add_argument("--depth", action="store_true", help="按分时可卖量建仓并对实际持仓逐日模拟退出")
+    parser.add_argument("--minute", action="store_true", help="按一分钟汇总和逐笔记录复算执行与资金约束")
+    parser.add_argument("--funded", action="store_true", help="保留原交易，复验闲置现金和只用新增到账收入的保护")
+    parser.add_argument("--order-window", action="store_true", help="用分时行情检验原委托在第二天和第五天的执行结果")
     parser.add_argument("--core-only", action="store_true", help="仅回放默认规则的核心对照")
     parser.add_argument("--capacity-stress", action="store_true", help="只检验起始资金与冲击成本")
     parser.add_argument("--generalization", action="store_true", help="在三个股票池逐年重开账户，分解选股与仓位贡献")
     parser.add_argument("--stability", action="store_true", help="比较风格权重、尾部损失和交易成本")
+    parser.add_argument("--expiry", action="store_true", help="复验股指期货交割日收盘后的仓位调整")
+    parser.add_argument("--invariant", action="store_true", help="按市场及小盘相对涨跌四种历史环境估计收益")
+    parser.add_argument("--marginal", action="store_true", help="按既有持仓和可成交金额估算入选相对于落选的增量")
+    parser.add_argument("--elastic", action="store_true", help="检验按当前可交易资产启用候补名额和退出限额")
+    parser.add_argument("--swaps", action="store_true", help="只替换同层新买单，保留预算和信号日损失曲线")
+    parser.add_argument("--losses", action="store_true", help="分层换股时与原账户共用信号日历史损失约束")
+    parser.add_argument("--earnings", action="store_true", help="按公告后的经营改善更新净收益并分日退出")
+    parser.add_argument("--reallocate", action="store_true", help="按单季利润变化换股，并在股票内调整尾部风险")
+    parser.add_argument("--matched", action="store_true", help="同类换股和相对回撤限额，含预设错日检验")
+    parser.add_argument("--diversified", action="store_true", help="按市值和相对强弱分配风险，含新增第六日错日检验")
     parser.add_argument("--balanced", action="store_true", help="按市值分组并每日检查市场广度，含错日和金价复验")
     parser.add_argument("--cushion", action="store_true", help="按账户实际损失和市场广度收缩风险，含错日和金价复验")
     parser.add_argument("--guarded", action="store_true", help="调仓、首次买入和补单前预留成交风险")
@@ -183,7 +287,8 @@ def main() -> None:
     data = args.data_dir or project / "data"
     experiments = (args.breadth, args.intramonth, args.neighbors, args.inventory, args.reserve, args.priority, args.dollars, args.ownership,
                    args.sweep, args.unified, args.resilience, args.rotation, args.crossfit, args.net, args.joint, args.guarded,
-                   args.balanced, args.cushion)
+                   args.balanced, args.cushion, args.diversified, args.matched, args.reallocate, args.earnings,
+                   args.invariant, args.expiry, args.losses, args.swaps, args.elastic, args.marginal, args.practical, args.order_window, args.funded, args.minute, args.depth, args.past, args.horizon, args.flow, args.risk_forecast, args.risk_action, args.risk_transfer, args.carry)
     if any(experiments):
         if (sum(experiments) > 1 or args.pressure or args.regime
                 or args.stability or args.generalization or args.core_only
@@ -191,10 +296,75 @@ def main() -> None:
             parser.error("Choose one study with its fixed comparison settings")
         sys.dont_write_bytecode = True
         sys.path.insert(0, str(code))
-        if args.balanced or args.cushion:
+        extensions = ("expiry", "marginal", "elastic", "swaps", "losses", "invariant", "earnings", "reallocate", "matched", "diversified", "cushion", "balanced")
+        if any(getattr(args, name) for name in extensions):
             from balanced_study import study
-            rule = "balanced" if args.balanced else "cushion"
-            study(data, args.output_dir or project/("results_"+rule), rule=rule)
+            rule = next(name for name in extensions if getattr(args, name))
+            external = None
+            if rule == "expiry":
+                import expiry_study
+                external = expiry_study.load(data)
+            study(data, args.output_dir or project/("results_"+rule), rule=rule, external=external)
+        elif args.carry:
+            import carry_study
+            from threadpoolctl import threadpool_limits
+            with threadpool_limits(limits=1, user_api="blas"):
+                carry_study.run(data, args.output_dir or project/"results_carry")
+        elif args.risk_transfer:
+            import risk_transfer
+            from threadpoolctl import threadpool_limits
+            with threadpool_limits(limits=1, user_api="blas"):
+                risk_transfer.run(data, args.output_dir or project/"results_risk_transfer")
+        elif args.risk_action:
+            import risk_orders
+            from threadpoolctl import threadpool_limits
+            with threadpool_limits(limits=1, user_api="blas"):
+                risk_orders.run(data, args.output_dir or project/"results_risk_action")
+        elif args.risk_forecast:
+            import risk_forecast
+            from threadpoolctl import threadpool_limits
+            with threadpool_limits(limits=1, user_api="blas"):
+                risk_forecast.run(data, args.output_dir or project/"results_risk_forecast")
+        elif args.horizon:
+            import horizon_study
+            from threadpoolctl import threadpool_limits
+            with threadpool_limits(limits=1, user_api="blas"):
+                horizon_study.run(data, args.output_dir or project/"results_horizon")
+        elif args.flow:
+            import flow_study
+            from threadpoolctl import threadpool_limits
+            with threadpool_limits(limits=1, user_api="blas"):
+                flow_study.run(data, args.output_dir or project/"results_flow")
+        elif args.past:
+            import past_study
+            from threadpoolctl import threadpool_limits
+            with threadpool_limits(limits=1, user_api="blas"):
+                past_study.run(data, None, args.output_dir or project/"results_past")
+        elif args.depth:
+            import depth_study
+            from threadpoolctl import threadpool_limits
+            with threadpool_limits(limits=1, user_api="blas"):
+                depth_study.run(data, None, args.output_dir or project/"results_depth")
+        elif args.minute:
+            import minute_study
+            from threadpoolctl import threadpool_limits
+            with threadpool_limits(limits=1, user_api="blas"):
+                minute_study.run(data, None, args.output_dir or project/"results_minute")
+        elif args.funded:
+            import cash_protection
+            from threadpoolctl import threadpool_limits
+            with threadpool_limits(limits=1, user_api="blas"):
+                cash_protection.run(data, args.output_dir or project/"results_funded")
+        elif args.order_window:
+            import order_window
+            from threadpoolctl import threadpool_limits
+            with threadpool_limits(limits=1, user_api="blas"):
+                order_window.run(data, None, args.output_dir or project/"results_order_window")
+        elif args.practical:
+            import bar_study
+            from threadpoolctl import threadpool_limits
+            with threadpool_limits(limits=1, user_api="blas"):
+                bar_study.run(data, None, args.output_dir or project/"results_bars")
         elif args.guarded:
             from joint_study import study
             study(data, args.output_dir or project/"results_guarded", trial="guarded")

@@ -7,6 +7,8 @@
 """
 from __future__ import annotations
 
+from trading_cost import BPS
+
 import numpy as np
 import pandas as pd
 
@@ -151,7 +153,7 @@ def audit(root, followup):
             d = d[d.coverage.eq("as_observed")].assign(market="sz")
             t = t[t.coverage.eq("as_observed")].assign(market="sz")
         def core(rows):
-            return rows[rows.strategy.isin(STYLES) & rows.cost_bps.eq(15) & rows.execution.eq("next_open")]
+            return rows[rows.strategy.isin(STYLES) & rows.cost_bps.eq(BPS) & rows.execution.eq("next_open")]
         index = KEYS+["date"]
         path = core(d).merge(core(t)[index+["signal_date"]], on=index, how="left", validate="one_to_one")
         path = path.sort_values(index)
