@@ -1,0 +1,27 @@
+{
+  "data": {
+    "market.npz": "465213045d47f52b9cc7b932fdb5cbe4b16e4ca029116d871ce396b1325219e1",
+    "ohlc.npz": "9ef0f6110ba783916ec99264b83bb361bf88c1996797e87862706043c291ebcc"
+  },
+  "two_day_rank_correlations": {
+    "a06_open_vol": 130,
+    "a12_volume_reversal": 131,
+    "a13_rank_cov": 131,
+    "a14_reversal_openvol": 130,
+    "a16_high_vol_cov": 130,
+    "a18_close_open": 130,
+    "a23_high_reversal": 131,
+    "a33_intraday": 130,
+    "a34_vol_reversal": 131,
+    "a38_ts_reversal": 130,
+    "a44_high_volume": 130,
+    "a53_low_shadow": 130
+  },
+  "selected_signals_rebuilt": [
+    "A16",
+    "A23"
+  ],
+  "ledger_reconstructions": 18,
+  "max_daily_nav_difference": 8.881784197001252e-16,
+  "research_trades": 11557
+}

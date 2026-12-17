@@ -1,0 +1,13 @@
+﻿strategy,period,mean,trades
+alpha101_0.00,full,0.231720808979,96
+alpha101_0.00,holdout,0.213567110109,60
+alpha101_0.17,full,0.307558204217,96
+alpha101_0.17,holdout,0.293286255667,60
+alpha101_0.25,full,0.370169610078,96
+alpha101_0.25,holdout,0.356363977566,60
+alpha101_0.33,full,0.427751959111,96
+alpha101_0.33,holdout,0.416446776907,60
+baseline_value_size,full,0.177577780806,96
+baseline_value_size,holdout,0.150164991388,60
+research_four_factor,full,0.231720808979,96
+research_four_factor,holdout,0.213567110109,60

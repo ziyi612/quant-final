@@ -1,0 +1,24 @@
+{
+  "fee_max_abs_error": 5.499940780584467e-15,
+  "account_rows": 64086,
+  "full_periods": 95,
+  "attr_max_abs_error": 7.999989559692722e-13,
+  "reg_median_r2": 0.0658662840438,
+  "alpha_verified": true,
+  "checks": 40,
+  "min_universe": 756,
+  "max_universe": 2163,
+  "selected": [
+    "a16_high_vol_cov",
+    "a23_high_reversal"
+  ],
+  "alpha_rows": 11652,
+  "all_ledger_rows": 75738,
+  "grid_weights": [
+    0.0,
+    0.167,
+    0.25,
+    0.333
+  ],
+  "benchmark_first_day_zero": true
+}
