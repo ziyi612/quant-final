@@ -19,7 +19,7 @@ plt.rcParams.update({'font.family':family,'axes.unicode_minus':False,'font.size'
 'ytick.major.size':0,'axes.grid.axis':'y','axes.grid':True,'grid.color':'#dce4ea','grid.linewidth':.8,'figure.facecolor':'white'})
 blue='#1C416C';teal='#007E80';red='#AD492E';grey='#738697';och='#BA7D23';light='#A5B7C4'
 colors={'index':grey,'research':blue,'baseline':och,'alpha101_0.17':teal,'alpha101_0.33':red,'alpha101_0.25':och,'research_iv':teal}
-labels={'index':'沪深300','research':'四因子','baseline':'双因子','alpha101_0.17':'价量 16.7%','alpha101_0.33':'价量 33.3%','alpha101_0.25':'价量 25%','research_iv':'逆波动'}
+labels={'index':'沪深300','research':'四因子','baseline':'双因子','alpha101_0.17':'量价 16.7%','alpha101_0.33':'量价 33.3%','alpha101_0.25':'量价 25%','research_iv':'逆波动'}
 data=pd.read_csv(r/'daily.csv',parse_dates=['date']).set_index('date')
 nav=(1+data).cumprod()
 def make(h=4.45):
@@ -36,9 +36,12 @@ def series(series,cols,key,yfmt=None,brk=True):
   ax.plot(series.index,series[j],lw=1.9 if j=='research' else 1.3,color=colors[j],label=labels[j],zorder=5 if j=='research' else 2)
  if brk:ax.axvline(pd.Timestamp('2021-01-01'),lw=1.1,ls='--',color='#85929d')
  ax.xaxis.set_major_locator(YearLocator());ax.xaxis.set_major_formatter(DateFormatter('%Y'))
- ax.set_xlim(series.index.min()-pd.Timedelta('40D'),series.index.max()+pd.Timedelta('45D'))
+ ax.set_xlim(series.index.min()-pd.Timedelta('40D'),series.index.max())
  if yfmt:ax.yaxis.set_major_formatter(PercentFormatter(yfmt,decimals=0))
- ax.yaxis.set_major_locator(MaxNLocator(6))
+ if key=='cost_group':
+  ax.set_yticks(np.arange(5)/100)
+ else:
+  ax.yaxis.set_major_locator(MaxNLocator(6))
  legend(ax,len(cols));save(fig,key)
 series(nav,['index','baseline','research'],'nav_group')
 series(nav/nav.cummax().clip(lower=1)-1,['baseline','research','research_iv'],'drawdown_group',1)

@@ -1,8 +1,26 @@
 # 沪市价值与低风险多因子策略
 
-《量化交易技术理论与实践》第 6 组期末项目。报告与答辩以沪市四因子等权为主方案，比较价值与规模双因子、逆波动配置和 Alpha101 量价扩展。主回测沿用提交 `1e071f9353527604a5372f5a9edb8125d4f66a89` 的数据和交易逻辑。模拟组合为[文星价值四因子](https://xueqiu.com/P/ZH3695748)。
+《量化交易技术理论与实践》第 6 组期末项目。我们比较双因子与四因子的实际持仓，分析收益来自哪些风格、市场下跌时减少了多少损失，以及增加的换手会抵消多少收益。报告和产品介绍见[交付目录](deliverables/README.md)。
 
-## 主要结论
+吴子意负责数据整理、基准模型、交易成本核算、收益归因与风险分析。许桂端负责稳健性检验与产品要素分析。单文星负责回测实现、Alpha101 扩展与报告撰写。
+
+## 95 个完整持有期的收益与风险
+
+四因子每期平均毛收益为 0.996%，低波动平均贡献 0.426 个百分点。双因子持仓也有低波动暴露，相同风格贡献为 0.240 个百分点。两者相差约 0.186 个百分点。
+
+| 同期沪深 300 | 期数 | 双因子平均净收益 | 四因子平均净收益 | 差值，百分点 | 四因子胜出期数 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 下跌 | 53 | −2.49% | −1.80% | +0.69 | 39 |
+| 未下跌 | 42 | 5.49% | 4.47% | −1.02 | 16 |
+| 全部 | 95 | 1.04% | 0.97% | −0.07 | 55 |
+
+两组持有期均从 2018 年 1 月 2 日成交后算至 2025 年 12 月 1 日成交后。四因子的持有期净收益标准差为 5.67%，低于双因子的 7.47%。逐期复利后两者累计收益分别为 116.70% 和 108.91%。这 95 期不含首次建仓费用及最后不足一期的收益，两组每期净收益均已用日度净值核对。
+
+按指数收益分组只用于事后分析。沪深 300 下跌的 53 期中，四因子仍有 37 期亏损。完整八年的最大回撤达到 33.29%，回到前高曾用时三年多。详见[逐期对照](deliverables/回测核验/holding_pairs.csv)和[分组统计](deliverables/回测核验/holding_summary.csv)。
+
+## 历史检验段的策略对照
+
+主回测沿用提交 `1e071f9353527604a5372f5a9edb8125d4f66a89` 的数据和交易逻辑。模拟组合为[文星价值四因子](https://xueqiu.com/P/ZH3695748)。
 
 月末确定得分，下一交易日收盘执行。买入与卖出分别按成交额的万分之五计费。目标 100 只，合格旧仓保留到排名 150。以下各项均按 2021—2025 年的 1,212 个交易日及 60 次调仓计算。
 
@@ -26,6 +44,7 @@
 python code/research.py --data-dir data --output-dir results
 python run.py --alpha101 --data-dir data --output-dir results_alpha101
 python code/course_review.py --research results --alpha results_alpha101 --output course_review
+python code/holding_review.py --research results --review course_review
 python code/verify_grid.py --data data --research results --alpha results_alpha101 --review course_review
 python code/course_figures.py course_review course_figures
 python -m unittest discover -s tests -p test_alpha101.py -v
@@ -40,4 +59,4 @@ python -m unittest discover -s tests -p test_alpha101.py -v
 
 ## 交付物
 
-[报告、演示、讲稿与打印版](deliverables/README.md)和[模拟组合说明](deliverables/雪球模拟组合说明.md)列出材料及使用口径。历史回测仅供课程研究，不代表未来收益。
+[报告、产品介绍与打印首页](deliverables/README.md)和[模拟组合说明](deliverables/雪球模拟组合说明.md)列出材料及使用口径。历史回测仅供课程研究，不代表未来收益。
